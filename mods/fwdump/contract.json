@@ -1,0 +1,20 @@
+{
+  "$comment": "The fwdump mod's own values; docs/mods.md \"A mod's own contract\".",
+  "dump": {
+    "$comment": "The SD card as vold mounts it (the same path as mods/analog's DCIM) and the folder on it that gets one folder per dump. A dump is written into a hidden folder ending in partial and renamed when it is complete; leftovers of an interrupted dump are removed by the next one.",
+    "sd": "/mnt/media_rw/sdcard0",
+    "dir": "dump",
+    "partial": ".partial",
+    "$comment_sources": "What is dumped: the filesystems mounted at these points, each once (a point on the same filesystem as an earlier one is skipped). Only read: block devices and files are opened read-only.",
+    "sources": ["/", "/system"],
+    "$comment_files": "In run/fwdump/: the lock that keeps one dump at a time, and the log the console's Logs screen shows.",
+    "lock": "dump.lock",
+    "log": "dump.log",
+    "$comment_io": "Read and write size, how often the output is synced (and dropped from the page cache, so the UI keeps its own pages), and what stays free on the card.",
+    "chunk_kb": 1024,
+    "sync_mb": 64,
+    "reserve_mb": 64,
+    "$comment_errors": "Unreadable files are logged by name up to this many; the rest only counted.",
+    "log_errors": 50
+  }
+}

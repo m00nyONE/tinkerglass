@@ -1,0 +1,28 @@
+{
+  "schema": 3,
+  "platforms": { "zv902": "1.0.1600" },
+  "sdk": "^1.0.0",
+  "id": "fwdump",
+  "name": "Firmware Dump",
+  "version": "0.1.0",
+  "summary": "Copies the goggles' root filesystem to the SD card, as files (rootFS) or as a raw image.",
+  "description": "Two buttons on its page (More → tinkerglass → Mods → Firmware Dump). rootFS writes the files of the root filesystem as a tar archive (owners, modes and SELinux labels kept); raw writes an image of the block device under it, which a PC mounts as ext4. Each dump goes to dump/<date>_<kind>/ on the SD card, named after the goggles' date. It checks that an SD card is mounted and has room first, only reads the goggles' storage, and runs at low priority while the goggles stay usable. Files larger than the card's filesystem allows (4 GB on FAT32) are split into numbered parts: join them with cat.",
+  "license": "AGPL-3.0-or-later",
+  "maturity": "alpha",
+  "default": false,
+  "capabilities": ["reads the root filesystem and its block device (read-only)", "writes the dump/ folder on the SD card"],
+  "build": {
+    "bins": { "fwdump": { "src": ["src/*.c"] } }
+  },
+  "menu": [
+    { "label": "rootFS", "subtitle": "The root filesystem's files as a .tar on the SD card",
+      "run": "fwdump", "args": ["rootfs"], "priority": 100, "kind": "action" },
+    { "label": "raw", "subtitle": "An image of the system block device on the SD card",
+      "run": "fwdump", "args": ["raw"], "priority": 110, "kind": "action" }
+  ],
+  "home": {
+    "glyph": "devices", "idle": "Ready", "hint": "Insert an SD card, then rootFS or raw",
+    "logs": [{ "label": "Dump", "file": "dump.log" }]
+  },
+  "page": { "status": true }
+}

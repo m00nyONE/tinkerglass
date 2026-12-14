@@ -1,0 +1,364 @@
+/* fwdump: `fwdump rootfs` or `fwdump raw`, started by the buttons on the mod's page. Checks the SD
+ * card, writes dump/<date>_<kind>/ on it (README.md) and reports through run/fwdump/status and
+ * dump.log. Only reads the goggles' storage. SPDX-License-Identifier: AGPL-3.0-or-later */
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
+#include <sys/utsname.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "fwdump.h"
+#include "tg_status.h"
+
+#ifndef TG_BUILD_VERSION
+#define TG_BUILD_VERSION "host"
+#endif
+
+static char g_status[PATH_MAX], g_log[PATH_MAX];
+static const char *g_label;          /* "rootFS" or "raw", as the buttons say */
+static uint64_t g_total;
+static int g_pct = -1;
+
+const char *fw_env_path(const char *env, const char *dflt) {
+#ifdef TG_HOST
+    const char *v = getenv(env);
+    if (v && *v) return v;
+#else
+    (void)env;
+#endif
+    return dflt;
+}
+
+uint64_t fw_part_max(void) {
+#ifdef TG_HOST
+    const char *v = getenv("TG_DUMP_PART_MAX");
+    if (v && *v) return strtoull(v, NULL, 10);
+#endif
+    return 0;
+}
+
+int fw_join(char *out, size_t n, const char *dir, const char *name) {
+    int k = snprintf(out, n, "%s/%s", dir, name);
+    if (k < 0 || (size_t)k >= n) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
+
+void fw_log(const char *fmt, ...) {
+    char line[PATH_MAX + 256];
+    time_t now = time(NULL);
+    struct tm tm;
+    size_t n = strftime(line, sizeof line, "%H:%M:%S ", localtime_r(&now, &tm));
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line + n, sizeof line - n - 1, fmt, ap);
+    va_end(ap);
+    strcat(line, "\n");
+    fputs(line, stderr);
+    int fd = *g_log ? open(g_log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644) : -1;
+    if (fd < 0) return;
+    if (write(fd, line, strlen(line)) < 0) { /* the log is best effort */ }
+    close(fd);
+}
+
+static void human(char *out, size_t n, uint64_t bytes) {
+    if (bytes >= 1000000000ULL) snprintf(out, n, "%.1f GB", (double)bytes / 1e9);
+    else snprintf(out, n, "%llu MB", (unsigned long long)((bytes + 999999) / 1000000));
+}
+
+/* live: tied to this process (gone with it); otherwise it stays until the next session */
+static void status(int live, const char *tone, const char *value, const char *detail) {
+    if (!*g_status) return;
+    char text[512];
+    int n = live ? tg_status_self(text, sizeof text) : 0;
+    if (n < 0 || (size_t)n >= sizeof text) n = 0;
+    snprintf(text + n, sizeof text - n, "tone=%s\nvalue=%s\ndetail=%s\n", tone, value, detail);
+    if (tg_status_store(g_status, text) < 0) fw_log("cannot write %s", g_status);
+}
+
+void fw_progress(uint64_t done) {
+    int pct = g_total ? (int)(done * 100 / g_total) : 0;
+    if (pct > 99) pct = 99;
+    if (pct == g_pct) return;
+    g_pct = pct;
+    char value[64], detail[96], a[24], b[24];
+    human(a, sizeof a, done);
+    human(b, sizeof b, g_total);
+    snprintf(value, sizeof value, "%s %d%%", g_label, pct);
+    snprintf(detail, sizeof detail, "%s of about %s", a, b);
+    status(1, "blue", value, detail);
+}
+
+static int fail(const char *value, const char *detail) {
+    fw_log("failed: %s (%s)", value, detail);
+    status(0, "red", value, detail);
+    return 1;
+}
+
+/* /proc/mounts escapes spaces and the like as \ooo */
+static void unescape(char *s) {
+    char *o = s;
+    for (; *s; s++)
+        if (s[0] == '\\' && s[1] >= '0' && s[1] <= '3' && s[2] >= '0' && s[2] <= '7' && s[3] >= '0' && s[3] <= '7') {
+            *o++ = (char)((s[1] - '0') << 6 | (s[2] - '0') << 3 | (s[3] - '0'));
+            s += 3;
+        } else *o++ = *s;
+    *o = 0;
+}
+
+/* 0: mounted writable; -1: not mounted; -2: mounted read-only. The last mount on sd counts. */
+static int sd_state(const char *sd) {
+    FILE *f = fopen(fw_env_path("TG_DUMP_MOUNTS", "/proc/mounts"), "re");
+    if (!f) return -1;
+    char line[1024];
+    int state = -1;
+    while (fgets(line, sizeof line, f)) {
+        char *save = NULL, *dev = strtok_r(line, " ", &save), *mnt = strtok_r(NULL, " ", &save);
+        char *type = strtok_r(NULL, " ", &save), *opts = strtok_r(NULL, " ", &save);
+        if (!dev || !mnt || !type || !opts) continue;
+        unescape(mnt);
+        if (strcmp(mnt, sd)) continue;
+        state = 0;
+        for (char *s2 = NULL, *o = strtok_r(opts, ",", &s2); o; o = strtok_r(NULL, ",", &s2))
+            if (!strcmp(o, "ro")) state = -2;
+    }
+    fclose(f);
+#ifndef TG_HOST
+    /* the folder itself must be another filesystem than the one it is in: never the goggles' flash */
+    char parent[PATH_MAX];
+    struct stat a, b;
+    snprintf(parent, sizeof parent, "%s/..", sd);
+    if (!state && (stat(sd, &a) < 0 || stat(parent, &b) < 0 || a.st_dev == b.st_dev)) state = -1;
+#endif
+    return state;
+}
+
+/* dump/: there, a folder, not a link */
+static int dump_dir(const char *path) {
+    if (mkdir(path, 0775) < 0 && errno != EEXIST) {
+        fw_log("cannot create %s: %s", path, strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (lstat(path, &st) < 0 || !S_ISDIR(st.st_mode)) {
+        fw_log("%s is not a folder", path);
+        return -1;
+    }
+    return 0;
+}
+
+/* a partial folder holds files only (fw_out writes no others) */
+static void remove_folder(const char *path) {
+    DIR *d = opendir(path);
+    if (d) {
+        for (struct dirent *e; (e = readdir(d));)
+            if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..") && unlinkat(dirfd(d), e->d_name, 0) < 0)
+                fw_log("cannot remove %s/%s: %s", path, e->d_name, strerror(errno));
+        closedir(d);
+    }
+    if (rmdir(path) < 0 && errno != ENOENT) fw_log("cannot remove %s: %s", path, strerror(errno));
+}
+
+/* what an interrupted dump left: .<name>.partial */
+static void remove_leftovers(const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    size_t sl = strlen(TG_DUMP_PARTIAL);
+    for (struct dirent *e; (e = readdir(d));) {
+        size_t nl = strlen(e->d_name);
+        if (e->d_name[0] != '.' || nl <= sl + 1 || strcmp(e->d_name + nl - sl, TG_DUMP_PARTIAL)) continue;
+        char path[PATH_MAX];
+        if (fw_join(path, sizeof path, dir, e->d_name) < 0) continue;
+        fw_log("removing the leftover %s", path);
+        remove_folder(path);
+    }
+    closedir(d);
+}
+
+static int sources(fw_source *out, int max, int raw) {
+    const char *list[] = TG_DUMP_SOURCES;
+    int nlist = TG_DUMP_SOURCES_COUNT;
+#ifdef TG_HOST
+    char env[PATH_MAX];
+    const char *e = getenv("TG_DUMP_SOURCES");
+    if (e && *e) {
+        snprintf(env, sizeof env, "%s", e);
+        nlist = 0;
+        for (char *s = NULL, *p = strtok_r(env, ",", &s); p && nlist < TG_DUMP_SOURCES_COUNT; p = strtok_r(NULL, ",", &s))
+            list[nlist++] = p;
+    }
+#endif
+    int n = 0;
+    for (int i = 0; i < nlist && n < max; i++) {
+        fw_source *s = &out[n];
+        memset(s, 0, sizeof *s);
+        snprintf(s->mnt, sizeof s->mnt, "%s", list[i]);
+        struct stat st;
+        struct statfs fs;
+        if (stat(s->mnt, &st) < 0 || statfs(s->mnt, &fs) < 0) { fw_log("%s: %s, skipped", s->mnt, strerror(errno)); continue; }
+        int dup = 0;
+        for (int k = 0; k < n; k++) dup |= out[k].dev == st.st_dev;
+        if (dup) continue;
+        s->dev = st.st_dev;
+        s->used = (uint64_t)(fs.f_blocks - fs.f_bfree) * (uint64_t)fs.f_bsize;
+        if (raw && fw_raw_resolve(s) < 0) continue;
+        n++;
+    }
+    return n;
+}
+
+/* "/" → root.img, "/system" → system.img */
+static void image_name(const fw_source *s, char *out, size_t n) {
+    const char *m = s->mnt[1] ? s->mnt + 1 : "root";
+    size_t k = 0;
+    for (; *m && k + 5 < n; m++) out[k++] = *m == '/' ? '_' : *m;
+    snprintf(out + k, n - k, ".img");
+}
+
+static void write_info(const char *dir, const char *kind, const char *when, const fw_source *src, int n) {
+    char path[PATH_MAX], text[4096];
+    struct utsname u;
+    if (uname(&u) < 0) memset(&u, 0, sizeof u);
+    int k = snprintf(text, sizeof text, "kind=%s\ndate=%s\ntinkerglass=%s\nkernel=%s %s\n", kind, when,
+                     TG_BUILD_VERSION, u.release, u.version);
+    for (int i = 0; i < n && k > 0 && (size_t)k < sizeof text; i++)
+        k += snprintf(text + k, sizeof text - k, "source=%s used=%llu%s%s%s%s size=%llu\n", src[i].mnt,
+                      (unsigned long long)src[i].used, src[i].devname[0] ? " device=" : "", src[i].devname,
+                      src[i].node[0] ? " node=" : "", src[i].node, (unsigned long long)src[i].size);
+    int fd = fw_join(path, sizeof path, dir, "info.txt") < 0 ? -1 : open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return;
+    if (write(fd, text, strlen(text)) < 0 || fsync(fd) < 0) fw_log("cannot write %s: %s", path, strerror(errno));
+    close(fd);
+}
+
+/* a dump must not slow the UI: lowest CPU and best-effort I/O priority */
+static void background(void) {
+    setpriority(PRIO_PROCESS, 0, 19);
+#ifdef SYS_ioprio_set
+    syscall(SYS_ioprio_set, 1 /* IOPRIO_WHO_PROCESS */, 0, 2 << 13 | 7 /* best effort, lowest */);
+#endif
+}
+
+int main(int argc, char **argv) {
+    int raw = argc == 2 && !strcmp(argv[1], "raw");
+    if (argc != 2 || (!raw && strcmp(argv[1], "rootfs"))) {
+        fprintf(stderr, "usage: fwdump rootfs|raw\n");
+        return 2;
+    }
+    const char *kind = raw ? "raw" : "rootfs";
+    g_label = raw ? "raw" : "rootFS";
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGXFSZ, SIG_IGN);   /* a file too large for the card: EFBIG, then the next part */
+    background();
+
+    const char *run = getenv("TG_RUN_DIR");
+    if (run && *run) {
+        char lock[PATH_MAX];
+        snprintf(g_status, sizeof g_status, "%s/" TG_HOME_STATUS, run);
+        snprintf(g_log, sizeof g_log, "%s/" TG_DUMP_LOG, run);
+        snprintf(lock, sizeof lock, "%s/" TG_DUMP_LOCK, run);
+        int fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) < 0) {
+            fw_log("%s: a dump is already running", kind);   /* its status stays */
+            return 1;
+        }
+    }
+    fw_log("%s: starting", kind);
+    status(1, "blue", g_label, "Checking the SD card");
+
+    const char *sd = fw_env_path("TG_DUMP_SD", TG_DUMP_SD);
+    int sdst = sd_state(sd);
+    if (sdst == -1) return fail("No SD card", "Insert one, then press again");
+    if (sdst == -2) return fail("SD card read-only", "Check the card's lock switch");
+
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s/" TG_DUMP_DIR, sd);
+    if (dump_dir(dir) < 0) return fail("Cannot use the SD card", "No " TG_DUMP_DIR " folder (see Logs)");
+    remove_leftovers(dir);
+
+    time_t now = time(NULL);
+    struct tm tm;
+    char date[16], when[32], base[48];
+    localtime_r(&now, &tm);
+    strftime(date, sizeof date, "%Y-%m-%d", &tm);
+    strftime(when, sizeof when, "%Y-%m-%d %H:%M:%S", &tm);
+    if (tm.tm_year + 1900 < 2024) fw_log("the clock is not set (%s); the dump is named after it anyway", date);
+    snprintf(base, sizeof base, "%s_%s", date, kind);
+
+    fw_source src[TG_DUMP_SOURCES_COUNT];
+    int n = sources(src, TG_DUMP_SOURCES_COUNT, raw);
+    if (!n) return fail("Nothing to dump", raw ? "No block device found (see Logs)" : "No filesystem found (see Logs)");
+    for (int i = 0; i < n; i++) g_total += raw ? src[i].size : src[i].used;
+
+    struct statfs fs;
+    char need[24], have[24];
+    uint64_t avail = statfs(sd, &fs) == 0 ? (uint64_t)fs.f_bavail * (uint64_t)fs.f_bsize : 0;
+    /* a tar holds a little more than the data: headers, and blocks of 512 */
+    uint64_t want = g_total + g_total / 50 + ((uint64_t)TG_DUMP_RESERVE_MB << 20);
+    human(need, sizeof need, want);
+    human(have, sizeof have, avail);
+    if (avail < want) {
+        char detail[96];
+        snprintf(detail, sizeof detail, "Needs %s, %s free", need, have);
+        return fail("Not enough space", detail);
+    }
+
+    char work[PATH_MAX], hidden[64];
+    snprintf(hidden, sizeof hidden, ".%s" TG_DUMP_PARTIAL, base);
+    if (fw_join(work, sizeof work, dir, hidden) < 0 || mkdir(work, 0775) < 0) {
+        fw_log("cannot create %s: %s", work, strerror(errno));
+        return fail("Cannot write the SD card", "See Logs");
+    }
+    fw_log("%s: %d source(s), about %s, %s free", kind, n, need, have);
+
+    uint64_t done = 0;
+    int rc = 0, unreadable = 0;
+    if (raw) {
+        for (int i = 0; i < n && !rc; i++) {
+            char file[64];
+            image_name(&src[i], file, sizeof file);
+            rc = fw_raw_dump(&src[i], work, file, &done);
+        }
+    } else rc = fw_tar_dump(src, n, work, "rootfs.tar", &done, &unreadable);
+    if (!rc) write_info(work, kind, when, src, n);
+
+    char final[PATH_MAX], name[64];
+    snprintf(name, sizeof name, "%s", base);
+    if (!rc && fw_join(final, sizeof final, dir, name) < 0) rc = -1;
+    for (int i = 2; !rc && access(final, F_OK) == 0 && i < 100; i++) {
+        snprintf(name, sizeof name, "%s-%d", base, i);
+        if (fw_join(final, sizeof final, dir, name) < 0) rc = -1;
+    }
+    if (!rc && (access(final, F_OK) == 0 || rename(work, final) < 0)) {
+        fw_log("cannot rename %s to %s: %s", work, final, strerror(errno));
+        rc = -1;
+    }
+    if (rc) {
+        remove_folder(work);
+        return fail("Dump failed", sd_state(sd) ? "The SD card is gone" : "See Logs");
+    }
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) { fsync(dfd); close(dfd); }
+
+    char detail[96], size[24];
+    human(size, sizeof size, done);
+    if (unreadable) snprintf(detail, sizeof detail, TG_DUMP_DIR "/%s, %d file(s) unreadable", name, unreadable);
+    else snprintf(detail, sizeof detail, TG_DUMP_DIR "/%s, %s", name, size);
+    fw_log("%s: saved %s/%s (%s read, %d file(s) unreadable)", kind, dir, name, size, unreadable);
+    status(0, unreadable ? "amber" : "green", "Saved", detail);
+    return 0;
+}
