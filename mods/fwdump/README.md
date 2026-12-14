@@ -1,16 +1,28 @@
 # Firmware Dump (`fwdump`)
 
-Copies the goggles' root filesystem to the SD card. Its page (More → tinkerglass → Mods →
+Copies the goggles' filesystems to the SD card: the root and every filesystem on the internal
+storage, except the media partition with the recordings. Its page (More → tinkerglass → Mods →
 Firmware Dump) has two buttons:
 
 | Button | Writes | Use |
 |---|---|---|
-| **rootFS** | `rootfs.tar`: the files of each source filesystem (owners, modes, links, device nodes, SELinux labels as pax `SCHILY.xattr.security.selinux` records) | browse or diff files: `tar -xpf rootfs.tar` (GNU tar: add `--xattrs --selinux` for the labels) |
-| **raw** | an image of the block device under each source filesystem, byte for byte (`<mount>.img`: `/` → `root.img`, `/system` → `system.img`) | mount on a PC: `mount -o ro,loop system.img /mnt` |
+| **rootFS** | `rootfs.tar`: the files of every source filesystem, each at its mount point (owners, modes, links, device nodes, SELinux labels as pax `SCHILY.xattr.security.selinux` records) | browse or diff files: `tar -xpf rootfs.tar` (GNU tar: add `--xattrs --selinux` for the labels) |
+| **raw** | an image of the block device under each source filesystem, byte for byte (`<mount>.img`: `/system` → `system.img`, `/vendor` → `vendor.img`, `/data` → `data.img`) | mount on a PC: `mount -o ro,loop system.img /mnt` |
 
-On the Goggles 3 (01.00.1600) `/` is a ramdisk with no block device and `/system` is the
-dm-verity device `dm-0` (about 650 MB): **rootFS** stores both, **raw** writes `system.img`
-only, the verified ext4 filesystem without its hash tree.
+The sources are found when a dump starts: `/`, then every filesystem `/proc/mounts` lists on a
+block device (such as `/system`, `/vendor`, `/data`), each once. Virtual filesystems (`/proc`,
+`/sys`, `/dev`, tmpfs, fuse) are never read: their files are the kernel's and the hardware's,
+and reading them can block or act. Left out as well are the internal media partition
+(`/mnt/media_rw/emulated`) and the SD card, where they are mounted and wherever the same
+filesystem is mounted again. On the Goggles 3 (01.00.1600) `/` is a ramdisk with no block
+device, so **raw** has no `root.img`; `system.img` is the dm-verity device `dm-0`, the verified
+ext4 filesystem without its hash tree.
+
+**raw** copies filesystems that are mounted and in use: `/data` and the logs change while they
+are read, so their images are only as consistent as after a power cut (`e2fsck` may have to fix
+them), and if `/data` is encrypted its image holds encrypted files. **rootFS** reads them through
+the mounted filesystem instead; a file that changes meanwhile is stored at its size when the
+dump reached it.
 
 Each dump goes to `dump/<YYYY-MM-DD>_<rootfs|raw>/` on the card (`-2`, `-3`, … when that
 name exists), named after the goggles' clock; `info.txt` next to it says what was read. A dump
@@ -28,16 +40,16 @@ Dump) has the details. One dump runs at a time; another press while it runs is i
 
 ## What it touches
 
-- Reads only: the filesystems mounted at `/` and `/system` (`contract.json` `dump.sources`),
-  each once and without crossing into other mounts (`/data`, `/vendor`, `/proc`, the card
-  itself), and for **raw** their block device (found by `st_dev` in `/sys/dev/block`, so the
-  dm-verity device under a verified root too). It opens them read-only and never mounts anything.
+- Reads only: the source filesystems above (`contract.json` `dump`: `root`, `exclude`), each
+  without crossing into another mount, and for **raw** their block devices (found by `st_dev`
+  in `/sys/dev/block`, so the dm-verity device under `/system` too). It opens them read-only
+  and never mounts anything.
 - Writes only: the `dump/` folder on the card and its own run folder.
 - Runs as its own process at the lowest CPU and I/O priority, and drops what it read and wrote
   from the page cache as it goes, so the UI stays responsive.
 
-The dump contains DJI's firmware: keep it to yourself, and never commit any of it to this
-repository (AGENTS.md).
+The dump contains DJI's firmware and, from `/data`, your goggles' own settings, pairings and
+keys: keep it to yourself, and never commit any of it to this repository (AGENTS.md).
 
 ## Test
 

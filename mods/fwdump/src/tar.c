@@ -202,6 +202,21 @@ static void walk(tar_t *t, char *fs, char *arc, dev_t root, int self) {
     closedir(d);
 }
 
+/* a mount point inside a filesystem stored before is in the archive already: its walk stored it
+ * as an empty folder */
+static int stored_before(const fw_source *src, int i) {
+    char parent[PATH_MAX];
+    struct stat st;
+    snprintf(parent, sizeof parent, "%s", src[i].mnt);
+    char *slash = strrchr(parent, '/');
+    if (!slash || !slash[1]) return 0;
+    slash[slash == parent ? 1 : 0] = 0;
+    if (stat(parent, &st) < 0) return 0;
+    for (int j = 0; j < i; j++)
+        if (src[j].dev == st.st_dev) return 1;
+    return 0;
+}
+
 int fw_tar_dump(const fw_source *src, int n, const char *dir, const char *file_name, uint64_t *done, int *unreadable_out) {
     tar_t *t = calloc(1, sizeof *t);
     if (!t || !(t->buf = malloc(FW_CHUNK))) { fw_log("out of memory"); free(t); return -1; }
@@ -212,10 +227,9 @@ int fw_tar_dump(const fw_source *src, int n, const char *dir, const char *file_n
         for (int i = 0; i < n && !t->fatal; i++) {
             fw_log("rootfs %s", src[i].mnt);
             snprintf(fs, sizeof fs, "%s", src[i].mnt);
-            /* "/" is "."; "/system" is "./system", stored by the walk of "/" already when it is
-             * a mount point there */
+            /* "/" is "."; "/system" is "./system" */
             snprintf(arc, sizeof arc, ".%s", strcmp(src[i].mnt, "/") ? src[i].mnt : "");
-            walk(t, fs, arc, src[i].dev, i == 0);
+            walk(t, fs, arc, src[i].dev, !stored_before(src, i));
         }
         put(t, ZERO, sizeof ZERO);   /* the end: two empty blocks */
         if (t->fatal) fw_out_abort(&t->out);

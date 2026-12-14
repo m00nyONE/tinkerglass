@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
@@ -119,31 +120,46 @@ static void unescape(char *s) {
     *o = 0;
 }
 
-/* 0: mounted writable; -1: not mounted; -2: mounted read-only. The last mount on sd counts. */
-static int sd_state(const char *sd) {
-    FILE *f = fopen(fw_env_path("TG_DUMP_MOUNTS", "/proc/mounts"), "re");
+typedef void (*mount_fn)(const char *mnt, char *opts, void *ctx);
+
+/* every line of the mounts table, in order: its mount point (unescaped) and options */
+static int each_mount(mount_fn fn, void *ctx) {
+    FILE *f = fopen(fw_env_path("TG_DUMP_MOUNTS", TG_DUMP_MOUNTS), "re");
     if (!f) return -1;
-    char line[1024];
-    int state = -1;
+    char line[PATH_MAX + 512];
     while (fgets(line, sizeof line, f)) {
         char *save = NULL, *dev = strtok_r(line, " ", &save), *mnt = strtok_r(NULL, " ", &save);
         char *type = strtok_r(NULL, " ", &save), *opts = strtok_r(NULL, " ", &save);
         if (!dev || !mnt || !type || !opts) continue;
         unescape(mnt);
-        if (strcmp(mnt, sd)) continue;
-        state = 0;
-        for (char *s2 = NULL, *o = strtok_r(opts, ",", &s2); o; o = strtok_r(NULL, ",", &s2))
-            if (!strcmp(o, "ro")) state = -2;
+        fn(mnt, opts, ctx);
     }
     fclose(f);
+    return 0;
+}
+
+typedef struct { const char *sd; int state; } sd_scan;
+
+static void sd_mount(const char *mnt, char *opts, void *ctx) {
+    sd_scan *c = ctx;
+    if (strcmp(mnt, c->sd)) return;
+    c->state = 0;   /* the last mount on it counts */
+    for (char *s = NULL, *o = strtok_r(opts, ",", &s); o; o = strtok_r(NULL, ",", &s))
+        if (!strcmp(o, "ro")) c->state = -2;
+}
+
+/* 0: mounted writable; -1: not mounted; -2: mounted read-only */
+static int sd_state(const char *sd) {
+    sd_scan c = { sd, -1 };
+    if (each_mount(sd_mount, &c) < 0) return -1;
 #ifndef TG_HOST
     /* the folder itself must be another filesystem than the one it is in: never the goggles' flash */
     char parent[PATH_MAX];
     struct stat a, b;
     snprintf(parent, sizeof parent, "%s/..", sd);
-    if (!state && (stat(sd, &a) < 0 || stat(parent, &b) < 0 || a.st_dev == b.st_dev)) state = -1;
+    if (!c.state && (stat(sd, &a) < 0 || stat(parent, &b) < 0 || a.st_dev == b.st_dev)) c.state = -1;
 #endif
-    return state;
+    return c.state;
 }
 
 /* dump/: there, a folder, not a link */
@@ -188,36 +204,84 @@ static void remove_leftovers(const char *dir) {
     closedir(d);
 }
 
-static int sources(fw_source *out, int max, int raw) {
-    const char *list[] = TG_DUMP_SOURCES;
-    int nlist = TG_DUMP_SOURCES_COUNT;
+#define MAX_EXCLUDE 64
+
+typedef struct {
+    fw_source *out;
+    int n, max, raw, any_dev;
+    const char *excl[TG_DUMP_EXCLUDE_COUNT + 1];
+    int nexcl;
+    dev_t exdev[MAX_EXCLUDE];
+    int nexdev;
+} src_scan;
+
+static int under(const char *path, const char *dir) {
+    size_t n = strlen(dir);
+    while (n > 1 && dir[n - 1] == '/') n--;
+    return !strncmp(path, dir, n) && (path[n] == 0 || path[n] == '/');
+}
+
+static int excluded_path(const src_scan *c, const char *mnt) {
+    for (int i = 0; i < c->nexcl; i++)
+        if (under(mnt, c->excl[i])) return 1;
+    return 0;
+}
+
+/* the filesystems mounted at or under an excluded path: also skipped where else they are mounted */
+static void exclude_mount(const char *mnt, char *opts, void *ctx) {
+    (void)opts;
+    src_scan *c = ctx;
+    struct stat st;
+    if (excluded_path(c, mnt) && c->nexdev < MAX_EXCLUDE && stat(mnt, &st) == 0) c->exdev[c->nexdev++] = st.st_dev;
+}
+
+static void add_source(src_scan *c, const char *mnt, int root) {
+    struct stat st;
+    struct statfs fs;
+    if (excluded_path(c, mnt) || stat(mnt, &st) < 0) return;
+    for (int i = 0; i < c->nexdev && !root; i++)
+        if (c->exdev[i] == st.st_dev) return;
+    /* virtual filesystems have no device number of a disk (major 0); the root is the ramdisk */
+    if (!root && !major(st.st_dev) && !c->any_dev) return;
+    for (int i = 0; i < c->n; i++)
+        if (c->out[i].dev == st.st_dev) return;
+    if (statfs(mnt, &fs) < 0) { fw_log("%s: %s, skipped", mnt, strerror(errno)); return; }
+    if (c->n == c->max) { fw_log("more than %d filesystems: %s skipped", c->max, mnt); return; }
+    fw_source *s = &c->out[c->n];
+    memset(s, 0, sizeof *s);
+    snprintf(s->mnt, sizeof s->mnt, "%s", mnt);
+    s->dev = st.st_dev;
+    s->used = (uint64_t)(fs.f_blocks - fs.f_bfree) * (uint64_t)fs.f_bsize;
+    if (c->raw && fw_raw_resolve(s) < 0) return;
+    c->n++;
+}
+
+static void source_mount(const char *mnt, char *opts, void *ctx) {
+    (void)opts;
+    add_source(ctx, mnt, 0);
+}
+
+/* the root first, then every filesystem on a disk in the mounts table's order, each once */
+static int sources(fw_source *out, int max, int raw, const char *sd) {
+    src_scan c = { .out = out, .max = max, .raw = raw };
+    const char *list[] = TG_DUMP_EXCLUDE;
+    for (int i = 0; i < TG_DUMP_EXCLUDE_COUNT; i++) c.excl[c.nexcl++] = list[i];
 #ifdef TG_HOST
-    char env[PATH_MAX];
-    const char *e = getenv("TG_DUMP_SOURCES");
-    if (e && *e) {
+    static char env[PATH_MAX];
+    const char *e = getenv("TG_DUMP_EXCLUDE");
+    if (e) {
         snprintf(env, sizeof env, "%s", e);
-        nlist = 0;
-        for (char *s = NULL, *p = strtok_r(env, ",", &s); p && nlist < TG_DUMP_SOURCES_COUNT; p = strtok_r(NULL, ",", &s))
-            list[nlist++] = p;
+        c.nexcl = 0;
+        for (char *s = NULL, *p = strtok_r(env, ",", &s); p && c.nexcl < TG_DUMP_EXCLUDE_COUNT; p = strtok_r(NULL, ",", &s))
+            c.excl[c.nexcl++] = p;
     }
+    c.any_dev = getenv("TG_DUMP_ANY_DEV") != NULL;   /* host tests: their tmpfs trees stand for disks */
 #endif
-    int n = 0;
-    for (int i = 0; i < nlist && n < max; i++) {
-        fw_source *s = &out[n];
-        memset(s, 0, sizeof *s);
-        snprintf(s->mnt, sizeof s->mnt, "%s", list[i]);
-        struct stat st;
-        struct statfs fs;
-        if (stat(s->mnt, &st) < 0 || statfs(s->mnt, &fs) < 0) { fw_log("%s: %s, skipped", s->mnt, strerror(errno)); continue; }
-        int dup = 0;
-        for (int k = 0; k < n; k++) dup |= out[k].dev == st.st_dev;
-        if (dup) continue;
-        s->dev = st.st_dev;
-        s->used = (uint64_t)(fs.f_blocks - fs.f_bfree) * (uint64_t)fs.f_bsize;
-        if (raw && fw_raw_resolve(s) < 0) continue;
-        n++;
-    }
-    return n;
+    c.excl[c.nexcl++] = sd;
+    if (each_mount(exclude_mount, &c) < 0) fw_log("cannot read the mounts table");
+    add_source(&c, fw_env_path("TG_DUMP_ROOT", TG_DUMP_ROOT), 1);
+    each_mount(source_mount, &c);
+    return c.n;
 }
 
 /* "/" → root.img, "/system" → system.img */
@@ -299,10 +363,13 @@ int main(int argc, char **argv) {
     if (tm.tm_year + 1900 < 2024) fw_log("the clock is not set (%s); the dump is named after it anyway", date);
     snprintf(base, sizeof base, "%s_%s", date, kind);
 
-    fw_source src[TG_DUMP_SOURCES_COUNT];
-    int n = sources(src, TG_DUMP_SOURCES_COUNT, raw);
+    static fw_source src[TG_DUMP_MAX_SOURCES];
+    int n = sources(src, TG_DUMP_MAX_SOURCES, raw, sd);
     if (!n) return fail("Nothing to dump", raw ? "No block device found (see Logs)" : "No filesystem found (see Logs)");
-    for (int i = 0; i < n; i++) g_total += raw ? src[i].size : src[i].used;
+    for (int i = 0; i < n; i++) {
+        g_total += raw ? src[i].size : src[i].used;
+        fw_log("source %s%s%s", src[i].mnt, raw ? " on " : "", raw ? src[i].devname : "");
+    }
 
     struct statfs fs;
     char need[24], have[24];

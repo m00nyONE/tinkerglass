@@ -5,8 +5,11 @@
 #define TG_DUMP_SD "/mnt/media_rw/sdcard0"
 #define TG_DUMP_DIR "dump"
 #define TG_DUMP_PARTIAL ".partial"
-#define TG_DUMP_SOURCES_COUNT 2
-#define TG_DUMP_SOURCES { "/", "/system" }
+#define TG_DUMP_ROOT "/"
+#define TG_DUMP_MOUNTS "/proc/mounts"
+#define TG_DUMP_EXCLUDE_COUNT 2
+#define TG_DUMP_EXCLUDE { "/mnt/media_rw/emulated", "/mnt/media_rw/sdcard0" }
+#define TG_DUMP_MAX_SOURCES 32
 #define TG_DUMP_LOCK "dump.lock"
 #define TG_DUMP_LOG "dump.log"
 #define TG_DUMP_CHUNK_KB 1024

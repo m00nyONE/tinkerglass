@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
-  existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync,
+  existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync,
   symlinkSync, writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -32,16 +32,18 @@ after(() => rmSync(TMP, { recursive: true, force: true }));
 interface Env { root: string; src: string; sd: string; run: string; mounts: string; env: NodeJS.ProcessEnv }
 
 let seq = 0;
-/** A source tree, an SD card folder (mounted unless told otherwise) and a run dir. */
-function fake(opts: { sd?: "rw" | "ro" | "none" } = {}): Env {
+/** A source tree (the root), an SD card folder (mounted unless told otherwise) and a run dir. Every
+ * mount in the table counts as on a disk (TG_DUMP_ANY_DEV); `mounts` adds lines to it. */
+function fake(opts: { sd?: "rw" | "ro" | "none"; mounts?: string[] } = {}): Env {
   const root = join(TMP, `r${seq++}`);
   const src = join(root, "src"), sd = join(root, "sd"), run = join(root, "run");
   for (const d of [src, sd, run]) mkdirSync(d, { recursive: true });
   const mounts = join(root, "mounts");
-  const lines = ["/dev/root / ext4 ro,seclabel 0 0"];
-  if (opts.sd !== "none") lines.push(`/dev/block/vold/public:179,65 ${sd} vfat ${opts.sd ?? "rw"},nosuid 0 0`);
+  const lines = [`/dev/block/dm-0 ${src} ext4 ro 0 0`, ...(opts.mounts ?? []).map((l) => l.replaceAll("$SRC", src))];
+  if (opts.sd !== "none") lines.push(`/dev/block/vold/sdcard0 ${sd} exfat ${opts.sd ?? "rw"},nosuid 0 0`);
   writeFileSync(mounts, lines.join("\n") + "\n");
-  const env = { ...process.env, TG_RUN_DIR: run, TG_DUMP_SD: sd, TG_DUMP_MOUNTS: mounts, TG_DUMP_SOURCES: src };
+  const env = { ...process.env, TG_RUN_DIR: run, TG_DUMP_SD: sd, TG_DUMP_MOUNTS: mounts, TG_DUMP_ROOT: src,
+    TG_DUMP_EXCLUDE: "", TG_DUMP_ANY_DEV: "1" };
   return { root, src, sd, run, mounts, env };
 }
 
@@ -91,7 +93,8 @@ test("a read-only SD card is refused", () => {
 });
 
 test("rootfs: a tar of the tree in dump/<date>_rootfs, which tar extracts as it was", () => {
-  const e = fake();
+  // a mount on the root's filesystem (a bind mount) is stored once, by the root's walk
+  const e = fake({ mounts: ["/dev/block/dm-0 $SRC/etc ext4 ro 0 0"] });
   const big = randomBytes(2_500_123);
   mkdirSync(join(e.src, "etc/deep"), { recursive: true });
   writeFileSync(join(e.src, "etc/big.bin"), big);
@@ -103,8 +106,7 @@ test("rootfs: a tar of the tree in dump/<date>_rootfs, which tar extracts as it 
   symlinkSync("deep/a.txt", join(e.src, "etc/link"));
   symlinkSync(`/${"t".repeat(150)}`, join(e.src, "etc/longlink"));
   execFileSync("mkfifo", [join(e.src, "fifo")]);
-  // a source on the same filesystem as an earlier one is not stored twice
-  const r = run(e, "rootfs", { TG_DUMP_SOURCES: `${e.src},${join(e.src, "etc")}` });
+  const r = run(e, "rootfs");
   assert.equal(r.code, 0, r.stderr);
 
   assert.deepEqual(dumps(e), [`${today()}_rootfs`]);
@@ -129,6 +131,36 @@ test("rootfs: a tar of the tree in dump/<date>_rootfs, which tar extracts as it 
   assert.equal(readlinkSync(x("etc/longlink")), `/${"t".repeat(150)}`);
   assert.equal(statSync(x("etc/hard.txt")).ino, statSync(x("etc/deep/a.txt")).ino);
   assert.ok(lstatSync(x("fifo")).isFIFO());
+});
+
+test("rootfs: every filesystem in the mounts table, but neither excluded nor virtual ones", (t) => {
+  if (!existsSync("/dev/shm") || statSync("/dev/shm").dev === statSync(TMP).dev) return t.skip("needs /dev/shm as a filesystem of its own");
+  const data = mkdtempSync("/dev/shm/fwdump-");
+  try {
+    mkdirSync(join(data, "misc"));
+    writeFileSync(join(data, "misc/settings.conf"), "x=1\n");
+    const e = fake({ mounts: [`/dev/block/mmcblk0p20 ${data} ext4 rw 0 0`] });
+    writeFileSync(join(e.src, "init"), "root\n");
+    const listing = (folder: string) => execFileSync("tar", ["-tf", join(e.sd, contract.dump.dir, folder, "rootfs.tar")],
+      { encoding: "utf8" }).trim().split("\n");
+
+    assert.equal(run(e, "rootfs").code, 0);
+    const all = listing(`${today()}_rootfs`);
+    assert.ok(all.includes(`.${e.src}/init`), "the root");
+    assert.ok(all.includes(`.${data}/misc/settings.conf`), "the other filesystem");
+
+    assert.equal(run(e, "rootfs", { TG_DUMP_EXCLUDE: dirname(data) }).code, 0);
+    const excluded = listing(`${today()}_rootfs-2`);
+    assert.ok(excluded.includes(`.${e.src}/init`));
+    assert.ok(!excluded.some((n) => n.startsWith(`.${data}`)), "nothing at or under an excluded path");
+
+    const env = { ...e.env };
+    delete env.TG_DUMP_ANY_DEV;   // /dev/shm is a tmpfs: no disk under it
+    assert.equal(spawnSync(BIN, ["rootfs"], { env }).status, 0);
+    assert.ok(!listing(`${today()}_rootfs-3`).some((n) => n.startsWith(`.${data}`)), "virtual filesystems are not read");
+  } finally {
+    rmSync(data, { recursive: true, force: true });
+  }
 });
 
 test("raw: the block device byte for byte, split into parts where the card ends a file", () => {
