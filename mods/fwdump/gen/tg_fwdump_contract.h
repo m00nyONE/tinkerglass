@@ -10,6 +10,15 @@
 #define TG_DUMP_EXCLUDE_COUNT 2
 #define TG_DUMP_EXCLUDE { "/mnt/media_rw/emulated", "/mnt/media_rw/sdcard0" }
 #define TG_DUMP_MAX_SOURCES 32
+#define TG_DUMP_FS_MOUNTS_COUNT 9
+#define TG_DUMP_FS_MOUNTS { "/", "/system", "/vendor", "/data", "/blackbox", "/blackbox/upgrade", "/cache", "/cali", "/factory_data" }
+#define TG_DUMP_FS_KEYS_COUNT 9
+#define TG_DUMP_FS_KEYS { "fs_root", "fs_system", "fs_vendor", "fs_data", "fs_blackbox", "fs_upgrade", "fs_cache", "fs_cali", "fs_factory" }
+#define TG_DUMP_FS_DEFAULTS_COUNT 9
+#define TG_DUMP_FS_DEFAULTS { 1, 1, 1, 1, 0, 0, 1, 1, 1 }
+#define TG_DUMP_FS_OTHER_KEY "fs_other"
+#define TG_DUMP_FS_OTHER_DEFAULT 1
+#define TG_DUMP_CONFIG_MAX 8192
 #define TG_DUMP_LOCK "dump.lock"
 #define TG_DUMP_LOG "dump.log"
 #define TG_DUMP_CHUNK_KB 1024

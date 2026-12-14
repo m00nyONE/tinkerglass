@@ -206,13 +206,46 @@ static void remove_leftovers(const char *dir) {
 
 #define MAX_EXCLUDE 64
 
+static char g_config[TG_DUMP_CONFIG_MAX];
+
+/* the settings file (key=value lines, only what someone set; the first of a key counts) */
+static void config_load(void) {
+    const char *path = getenv("TG_CONFIG_FILE");
+    int fd = path && *path ? open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW) : -1;
+    if (fd < 0) return;
+    ssize_t n = read(fd, g_config, sizeof g_config - 1);
+    close(fd);
+    g_config[n > 0 ? n : 0] = 0;
+}
+
+static int config_bool(const char *key, int dflt) {
+    size_t kl = strlen(key);
+    for (const char *l = g_config; *l;) {
+        if (!strncmp(l, key, kl) && l[kl] == '=') return l[kl + 1] == '1' ? 1 : l[kl + 1] == '0' ? 0 : dflt;
+        const char *nl = strchr(l, '\n');
+        if (!nl) break;
+        l = nl + 1;
+    }
+    return dflt;
+}
+
+/* the switch of the filesystem at mnt (the root's for the root, wherever it is) */
+static int fs_on(const char *mnt, int root) {
+    static const char *const mounts[] = TG_DUMP_FS_MOUNTS, *const keys[] = TG_DUMP_FS_KEYS;
+    static const int defaults[] = TG_DUMP_FS_DEFAULTS;
+    for (int i = 0; i < TG_DUMP_FS_MOUNTS_COUNT; i++)
+        if (!strcmp(root ? "/" : mnt, mounts[i])) return config_bool(keys[i], defaults[i]);
+    return config_bool(TG_DUMP_FS_OTHER_KEY, TG_DUMP_FS_OTHER_DEFAULT);
+}
+
 typedef struct {
     fw_source *out;
     int n, max, raw, any_dev;
     const char *excl[TG_DUMP_EXCLUDE_COUNT + 1];
     int nexcl;
     dev_t exdev[MAX_EXCLUDE];
-    int nexdev;
+    int nexdev, off;
+    const char *root;
 } src_scan;
 
 static int under(const char *path, const char *dir) {
@@ -227,12 +260,20 @@ static int excluded_path(const src_scan *c, const char *mnt) {
     return 0;
 }
 
-/* the filesystems mounted at or under an excluded path: also skipped where else they are mounted */
+/* the filesystems mounted at or under an excluded path, and those switched off: also skipped
+ * where else they are mounted */
 static void exclude_mount(const char *mnt, char *opts, void *ctx) {
     (void)opts;
     src_scan *c = ctx;
     struct stat st;
-    if (excluded_path(c, mnt) && c->nexdev < MAX_EXCLUDE && stat(mnt, &st) == 0) c->exdev[c->nexdev++] = st.st_dev;
+    if (stat(mnt, &st) < 0) return;
+    int excluded = excluded_path(c, mnt);
+    int off = !excluded && strcmp(mnt, c->root) && (major(st.st_dev) || c->any_dev) && !fs_on(mnt, 0);
+    if (off) {
+        fw_log("%s is off in the settings, skipped", mnt);
+        c->off++;
+    }
+    if ((excluded || off) && c->nexdev < MAX_EXCLUDE) c->exdev[c->nexdev++] = st.st_dev;
 }
 
 static void add_source(src_scan *c, const char *mnt, int root) {
@@ -245,6 +286,11 @@ static void add_source(src_scan *c, const char *mnt, int root) {
     if (!root && !major(st.st_dev) && !c->any_dev) return;
     for (int i = 0; i < c->n; i++)
         if (c->out[i].dev == st.st_dev) return;
+    if (!fs_on(mnt, root)) {
+        fw_log("%s is off in the settings, skipped", mnt);
+        c->off++;
+        return;
+    }
     if (statfs(mnt, &fs) < 0) { fw_log("%s: %s, skipped", mnt, strerror(errno)); return; }
     if (c->n == c->max) { fw_log("more than %d filesystems: %s skipped", c->max, mnt); return; }
     fw_source *s = &c->out[c->n];
@@ -258,12 +304,14 @@ static void add_source(src_scan *c, const char *mnt, int root) {
 
 static void source_mount(const char *mnt, char *opts, void *ctx) {
     (void)opts;
-    add_source(ctx, mnt, 0);
+    src_scan *c = ctx;
+    if (strcmp(mnt, c->root)) add_source(c, mnt, 0);
 }
 
-/* the root first, then every filesystem on a disk in the mounts table's order, each once */
-static int sources(fw_source *out, int max, int raw, const char *sd) {
-    src_scan c = { .out = out, .max = max, .raw = raw };
+/* the root first, then every filesystem on a disk in the mounts table's order, each once;
+ * *off: how many the settings left out */
+static int sources(fw_source *out, int max, int raw, const char *sd, int *off) {
+    src_scan c = { .out = out, .max = max, .raw = raw, .root = fw_env_path("TG_DUMP_ROOT", TG_DUMP_ROOT) };
     const char *list[] = TG_DUMP_EXCLUDE;
     for (int i = 0; i < TG_DUMP_EXCLUDE_COUNT; i++) c.excl[c.nexcl++] = list[i];
 #ifdef TG_HOST
@@ -279,8 +327,9 @@ static int sources(fw_source *out, int max, int raw, const char *sd) {
 #endif
     c.excl[c.nexcl++] = sd;
     if (each_mount(exclude_mount, &c) < 0) fw_log("cannot read the mounts table");
-    add_source(&c, fw_env_path("TG_DUMP_ROOT", TG_DUMP_ROOT), 1);
+    add_source(&c, c.root, 1);
     each_mount(source_mount, &c);
+    *off = c.off;
     return c.n;
 }
 
@@ -364,7 +413,10 @@ int main(int argc, char **argv) {
     snprintf(base, sizeof base, "%s_%s", date, kind);
 
     static fw_source src[TG_DUMP_MAX_SOURCES];
-    int n = sources(src, TG_DUMP_MAX_SOURCES, raw, sd);
+    int off = 0;
+    config_load();
+    int n = sources(src, TG_DUMP_MAX_SOURCES, raw, sd, &off);
+    if (!n && off) return fail("Nothing to dump", "Every filesystem found is off below");
     if (!n) return fail("Nothing to dump", raw ? "No block device found (see Logs)" : "No filesystem found (see Logs)");
     for (int i = 0; i < n; i++) {
         g_total += raw ? src[i].size : src[i].used;

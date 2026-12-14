@@ -18,6 +18,13 @@ filesystem is mounted again. On the Goggles 3 (01.00.1600) `/` is a ramdisk with
 device, so **raw** has no `root.img`; `system.img` is the dm-verity device `dm-0`, the verified
 ext4 filesystem without its hash tree.
 
+Below the buttons, a switch per filesystem picks what both buttons dump: `/ (ramdisk)`,
+`/system`, `/vendor`, `/data`, `/blackbox`, `/blackbox/upgrade`, `/cache`, `/cali`,
+`/factory_data`, and **Other filesystems** for any not in that list. All are on except
+`/blackbox`, DJI's flight and system logs (several GB), and `/blackbox/upgrade`, a filesystem of
+its own mounted inside it with a switch of its own. They take effect at the next press, and a
+filesystem switched off is skipped wherever it is mounted.
+
 **raw** copies filesystems that are mounted and in use: `/data` and the logs change while they
 are read, so their images are only as consistent as after a power cut (`e2fsck` may have to fix
 them), and if `/data` is encrypted its image holds encrypted files. **rootFS** reads them through
@@ -40,7 +47,8 @@ Dump) has the details. One dump runs at a time; another press while it runs is i
 
 ## What it touches
 
-- Reads only: the source filesystems above (`contract.json` `dump`: `root`, `exclude`), each
+- Reads only: the source filesystems above (`contract.json` `dump`: `root`, `exclude`, and the
+  switches' mount points and defaults in `fs_*`, the same as `mod.json` `config`), each
   without crossing into another mount, and for **raw** their block devices (found by `st_dev`
   in `/sys/dev/block`, so the dm-verity device under `/system` too). It opens them read-only
   and never mounts anything.

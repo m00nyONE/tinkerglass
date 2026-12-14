@@ -70,6 +70,22 @@ test("the manifest is valid and has the two buttons", () => {
   assert.deepEqual(m.menu?.map((x) => [x.label, x.args, x.kind]), [["rootFS", ["rootfs"], "action"], ["raw", ["raw"], "action"]]);
 });
 
+test("a switch per filesystem in the settings, with the program's defaults (contract.json)", () => {
+  const config = JSON.parse(readFileSync(resolve(HERE, "../mod.json"), "utf8")).config as Record<string, { type: string; default: boolean; label: string }>;
+  const d = contract.dump;
+  assert.equal(d.fs_keys.length, d.fs_mounts.length);
+  assert.equal(d.fs_defaults.length, d.fs_mounts.length);
+  assert.deepEqual(Object.keys(config).sort(), [...d.fs_keys, d.fs_other_key].sort());
+  d.fs_keys.forEach((k, i) => {
+    assert.equal(config[k].type, "bool");
+    assert.equal(config[k].default, d.fs_defaults[i] === 1, k);
+    assert.ok(config[k].label.startsWith(d.fs_mounts[i]), `${k} is labelled with its mount point`);
+  });
+  assert.equal(config[d.fs_other_key].default, d.fs_other_default === 1);
+  assert.equal(config.fs_blackbox.default, false);
+  assert.equal(config.fs_upgrade.default, false);
+});
+
 test("without an argument it only says how to use it", () => {
   const e = fake();
   assert.equal(run(e, "bogus").code, 2);
@@ -158,6 +174,26 @@ test("rootfs: every filesystem in the mounts table, but neither excluded nor vir
     delete env.TG_DUMP_ANY_DEV;   // /dev/shm is a tmpfs: no disk under it
     assert.equal(spawnSync(BIN, ["rootfs"], { env }).status, 0);
     assert.ok(!listing(`${today()}_rootfs-3`).some((n) => n.startsWith(`.${data}`)), "virtual filesystems are not read");
+
+    // the switches on the page: the root's by its role, a filesystem not in the list by fs_other
+    const conf = join(e.root, "fwdump.conf");
+    writeFileSync(conf, "fs_other=0\n");
+    assert.equal(run(e, "rootfs", { TG_CONFIG_FILE: conf }).code, 0);
+    const noOther = listing(`${today()}_rootfs-4`);
+    assert.ok(noOther.includes(`.${e.src}/init`));
+    assert.ok(!noOther.some((n) => n.startsWith(`.${data}`)), "fs_other off");
+
+    writeFileSync(conf, "fs_root=0\nfs_other=1\n");
+    assert.equal(run(e, "rootfs", { TG_CONFIG_FILE: conf }).code, 0);
+    const noRoot = listing(`${today()}_rootfs-5`);
+    assert.ok(!noRoot.some((n) => n.startsWith(`.${e.src}`)), "fs_root off");
+    assert.ok(noRoot.includes(`.${data}/misc/settings.conf`));
+
+    writeFileSync(conf, "fs_root=0\nfs_other=0\n");
+    assert.equal(run(e, "rootfs", { TG_CONFIG_FILE: conf }).code, 1);
+    assert.equal(status(e).value, "Nothing to dump");
+    assert.match(status(e).detail, /off/);
+    assert.match(readFileSync(join(e.run, contract.dump.log), "utf8"), new RegExp(`${data} is off in the settings`));
   } finally {
     rmSync(data, { recursive: true, force: true });
   }
