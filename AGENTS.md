@@ -27,7 +27,7 @@ Instructions for coding agents (Claude Code, Copilot, others). Human overview: [
 | [host/core](host/core) | TypeScript shared by web and CLI: DUML, bundle, plan, install, tgd client |
 | [host/cli](host/cli) | `./tg` |
 | [host/web](host/web) | SvelteKit static site |
-| [docs](docs) | architecture, safety, mods, dev |
+| [docs](docs) | architecture, safety, mods, dev; [docs/proposals](docs/proposals) holds research and plans for features **not built yet**, never a description of current behaviour |
 
 ## Commands
 

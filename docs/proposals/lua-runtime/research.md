@@ -1,5 +1,9 @@
 # Research: a Lua runtime in tinkerglass core
 
+Status: research, done. Its open decisions are settled in [plan.md](plan.md) (Lua 5.5, outside
+the stock UI, a whitelist generated from annotations), which overrides the recommendations below
+where they differ.
+
 Question: can tinkerglass get a Lua runtime in its core, how hard is it, and what has to be taken
 into account? Based on AGENTS.md, all of `docs/`, the SDK, loader, core modules, build and planner
 code at commit `15b351f`, and a cross-compile of Lua with this repository's own flags. Nothing here
