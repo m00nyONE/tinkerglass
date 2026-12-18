@@ -1,360 +1,536 @@
-# Plan: a Lua runtime for mods
+# Plan: Lua apps as mods, with a Lua runtime mod
 
-Status: planned. Nothing of it is implemented.
+Status: planned, nothing implemented. Replaces two earlier versions from 2026-12-18 (a core runtime
+with generated bindings; one Lua mod with bundled and uploaded apps), both dropped
+([research.md](research.md), last section).
 
-Goal: mods written in Lua 5.5, run by a small core runtime **outside the stock UI**, with access only
-to library functions the C code explicitly marks for Lua. The bindings are generated from those marks,
-so nothing unmarked can reach a script. Background, measurements and alternatives:
-[research.md](research.md).
+Goal: apps written in Lua 5.5 are **ordinary mods**: own repository, `mod.json`, menu entries,
+settings, Home row, data slots, attested releases, the marketplace. Each carries a small native
+`loader.c` that hands the scripts named in its `lua.json` to the **Lua runtime mod**, which runs them
+with hand-written bindings. Mods register for **predefined events** (state changes the runtime mod
+observes on the platform, and events other mods declare and fire). The platform does not change; Lua
+never runs inside the stock UI.
 
 ## Decisions
 
 | # | Decision | Why |
 |---|---|---|
-| D1 | **Lua 5.5.1**, vendored unmodified in `device/lib/lua` | requested; `global` declarations catch typos; measured: builds with our flags, 275 KB stripped (`-O2`) |
-| D2 | **Its own process**: one core program `core/bin/tinkerglass_lua` (module `core.lua`) runs a mod's script; `core.menu` starts it like any app | a script error, hang or interpreter bug ends that app, never `dji_glasses` (safety.md I2, I3); no change to the health check or suspect naming |
-| D3 | **Whitelist by annotation**: `TG_LUA(...)` marks on C declarations in a fixed list of headers; a generator writes all bindings | one place says what Lua may call; an unmarked function has no binding at all; the committed generated files show every change to the surface in review |
-| D4 | **Generator reads clang's AST** (the NDK's clang, `-ast-dump=json`), not a hand-written C parser | exact types after typedefs, struct fields, enum constants, doc comments; prototype below |
-| D5 | **Strict sandbox**: no `io`, `os`, `package.loadlib`, `debug`, `string.dump`, binary chunks; `require` only finds the mod's own scripts | Lua's own libraries would bypass the whitelist |
-| D6 | **No raw fds or paths cross into Lua**: handles (userdata) for resources, paths only relative to the mod's own folders, the mod's id injected, never passed | a whitelisted `tgc_write_str(path, …)` would otherwise write anywhere (Rule 1) |
-| D7 | Scripts are installed as source and checked at build/pack time; no bytecode | Lua does not verify bytecode |
-| D8 | Not in scope: Lua inside `dji_glasses`, hooks, hub providers, native Lua C modules, LuaJIT | D2; hooks stay C; the hub stays "core, not extensible" |
+| D1 | Two kinds of mods: the **runtime mod** (`tinkerglass-mod-lua`, id `lua`) and **Lua app mods** (any repository) that `require` it | the runtime is maintained once; apps are mods like any other |
+| D2 | **Lua 5.5.1**, vendored unmodified in the runtime mod | requested; measured: builds with the platform's flags, 275 KB |
+| D3 | Each app mod builds `loader.c` as its program(s); the loader **forks, execs the runtime and waits**, forwarding signals | the mod has code and its menu entries run its own program (platform rules); `core.link` sees the app as running because its process is the loader (research.md) |
+| D4 | `loader.c` is a verbatim copy from the runtime's template; everything that can change lives in the runtime; the hand-over is a versioned **loader ABI** | thousands of copies of a 6 KB file must never need an update |
+| D5 | `lua.json` names the programs and their main scripts; the scripts are the app mod's `assets` | installed, hash-checked and attested with the mod; no uploads, nothing unpacked |
+| D6 | **Hand-written bindings** in the runtime, a small idiomatic `tg` module, acting for the app mod that started it | maintenance stays in the runtime; the whitelist is its registration tables, pinned by a snapshot test |
+| D7 | Strict sandbox: no `io`, `os`, `package`, `debug`, `string.dump`, binary chunks; files only through bindings, inside the app mod's own installed files, `data/` and `run/` | the bindings are the only way out of the interpreter |
+| D8 | **No platform change**; no `preload` in either kind of mod | independent; a fault ends that app, never `dji_glasses` |
+| D9 | **Events through a broker of the runtime mod**: `lua_events`, a small C program (no Lua) serving a socket in `run/lua/`, started on demand by the first runtime, modelled on the hub | apps are separate processes; the platform has no event bus for mods and the hub stays core-only |
+| D10 | **Only predefined events**: built-in `lua.*` events fired by the broker, and `<mod>.*` events each mod declares in its `lua.json`; the broker knows every emitter from the kernel (`SO_PEERCRED`, the executable's path), never from what a client says | a mod can fire only its own declared events with the declared fields; subscribers can trust `from` |
+| D11 | Events reach **running** subscribers; callbacks run only while the app waits | mods have nothing that starts with the session (research.md); single-threaded Lua stays simple |
 
-## Prototype results (2026-12-18, NDK r30, host only)
-
-- `__attribute__((annotate(...)))` behind a macro is kept by clang on functions, `static inline`
-  functions (most of `tg_hub.h`, `tg_status.h`), parameters, struct fields, structs and enums;
-  unmarked declarations carry none.
-- `-ast-dump=json` gives each declaration's exact types but **not the annotation's string**. The
-  attribute's `expansionLoc` points at the macro call in the header, so the generator reads
-  `TG_LUA("…")` from the source text there. (The text dump `-ast-dump` shows the strings too.)
-- `-fparse-all-comments` attaches the comment above a declaration as `FullComment`: the generator can
-  copy C documentation into the Lua stubs.
-- Lua 5.5.1's only warning under `-D_FORTIFY_SOURCE=2` (`lauxlib.c`, 0-byte `memset` in
-  `luai_makeseed`) disappears when `luai_makeseed` is defined through `-include` (Lua 5.5 has no
-  `LUA_USER_H`): 0 warnings, sources untouched.
-- Lua 5.5 embedding API differences that matter: `lua_newstate(alloc, ud, seed)` takes a seed;
-  `luaL_openselectedlibs(L, load_mask, preload_mask)` opens exactly the libraries we allow.
-
-## Layout
+## How it fits together
 
 ```
-device/lib/lua/                 Lua 5.5.1 src/*.{c,h} minus lua.c, luac.c (unmodified), LICENSE (MIT),
-                                README.md (version, URL, sha256 of the tarball)
-device/lib/lua/tg_luaconf.h     force-included: luai_makeseed() from getrandom()
-device/sdk/tg_lua_api.h         the annotation macros (empty outside the generator's scan)
-device/sdk/lua/tg.d.lua         GENERATED: LuaLS stubs, the documented Lua surface for mod authors
-device/core/lua/mod.json        core.lua; bins.tinkerglass_lua, "use": ["ui", "lua"]
-device/core/lua/main.c          entry: environment, arguments, exit codes
-device/core/lua/runtime.{c,h}   state, allocator cap, busy limit, sandbox, require, handles, errors,
-                                the argument helpers generated code calls (tgl_check_*)
-device/core/lua/api/*.{c,h}     annotated wrappers where a C function is not safe or not bindable as is
-device/core/lua/exports.txt     the headers the generator scans, one per line
-device/core/lua/gen/            GENERATED: tg_lua_bind.c (never edit)
-device/core/lua/test/           host tests (runtime, sandbox, limits, generated bindings)
-host/cli/src/luagen.ts          the generator
-mods/template_lua/              starting point for Lua mods (alpha, like mods/template)
+a tap in the console, a launch request (tg dev open, core.link, another app)
+└─ core.menu: fork/exec mods/<app>/bin/<program>, TG_MOD_ID=<app>, TG_RUN_DIR, TG_DATA_DIR, …
+   └─ loader (the app mod's program, from loader.c)          ← core.link's "the app"
+      └─ fork/exec <same version>/mods/lua/bin/lua run --abi=1 \
+             --manifest=<same version>/mods/<app>/assets/lua.json --program=<program> -- [args]
+         └─ the runtime: reads lua.json, runs <main>.lua in a sandbox; its bindings act for <app>:
+            its settings, its data/ and run/ folders, its Home row, its log lines
+            └─ connects to run/lua/events.sock; if nothing answers, starts the broker:
+               <same version>/mods/lua/bin/lua_events (own session, one per session)
+               ├─ events from every runtime and from native programs using tg_lua_events.h
+               └─ built-in events from watching platform state: status and toggle files,
+                  config and data stamps, display state, /proc
 ```
 
-## Annotations
+## The runtime mod
 
-`device/sdk/tg_lua_api.h`:
-
-```c
-/* Marks what core.lua exposes to Lua mods (docs/lua.md). Empty in every build; the binding
- * generator compiles the headers in device/core/lua/exports.txt with -DTG_LUA_SCAN and reads them. */
-#ifdef TG_LUA_SCAN
-#define TG_LUA(spec)     __attribute__((annotate("tg_lua")))
-#define TG_LUA_ARG(spec) __attribute__((annotate("tg_lua_arg")))
-#else
-#define TG_LUA(spec)
-#define TG_LUA_ARG(spec)
-#endif
-```
-
-Normal builds are byte-identical with or without marks. `spec` is one string literal: a Lua name,
-then space-separated flags.
-
-| Mark on | Spec | Effect |
-|---|---|---|
-| function | `"<module>.<name> [flags]"` | `tg.<module>.<name>(…)`; if the first parameter is a handle, also the method `h:<name>(…)` |
-| enum | `"<module>.<table>"` | constants as `tg.<module>.<table>.<NAME>` (common prefix stripped: `TG_UI_UP` → `tg.ui.key.UP`); parameters of that enum type are checked against its constants |
-| struct typedef | `"<module>.<Type>"` | a Lua table converts to and from it, field by field; missing fields are zero/NULL |
-| parameter or struct field | `TG_LUA_ARG("<spec>")` | see below |
-
-Function flags:
-
-| Flag | Meaning |
-|---|---|
-| `new=<class>` | returns a handle of `<class>` (an opaque pointer); `NULL` → `nil, message` |
-| `free=<class>` | the destructor: also `__close` and `__gc`; the handle is invalid afterwards (later calls raise "closed") |
-| `err=neg` / `err=null` / `err=nonzero` | failure convention → `nil, strerror(errno)` instead of the raw value |
-| `wait=<param>` | `<param>` is a timeout in ms: the call is made in slices of `limits.lua_wait_slice_ms`, checking the stop flag between slices, so a SIGTERM or the busy limit is never stuck behind it; `-1` means "until something arrives or the app is stopped" |
-
-Parameter specs:
-
-| Spec | Lua side | C side |
-|---|---|---|
-| `self` | not passed | the running mod's id (`const char *`) |
-| `path=data` / `path=run` / `path=files` | a relative path | validated (`tgc_valid_relpath`), joined under `data/<id>/`, `run/<id>/` or the mod's installed files; `files` only on read functions (review) |
-| `out=<len>` | returned as a string | a scratch buffer of `limits.lua_out_bytes`; `<len>` is filled in, not passed |
-| `len=<ptr>` | not passed | the byte length of the string or array `<ptr>` |
-| `array=<count>` | a sequence (of numbers, strings or tables of an annotated struct) | a scratch array, `<count>` filled in; at most `limits.lua_array_max` |
-| `ret` | an extra return value | a pointer to a scalar or annotated struct the function fills |
-| `opt=<literal>` | may be omitted or `nil` | the default |
-| `index` | 1-based | 0-based (`n - 1`; negative values pass unchanged); as a function flag it applies to the return value |
-| `keep` | | the callee keeps the pointer: the Lua value is anchored in the first parameter's handle (uservalue) as long as the handle lives |
-
-Example, in `device/lib/ui/tg_ui.h` (the C API itself is unchanged):
-
-```c
-#include "tg_lua_api.h"
-enum TG_LUA("ui.key") tg_ui_key { TG_UI_NONE = 0, TG_UI_UP, /* … */ };
-TG_LUA("ui.open new=ui")  tg_ui *tg_ui_open(const char *app);
-TG_LUA("ui.close free=ui") void tg_ui_close(tg_ui *ui);
-TG_LUA("ui.key wait=timeout_ms") int tg_ui_key(tg_ui *ui, TG_LUA_ARG("opt=-1") int timeout_ms);
-TG_LUA("ui.text") int tg_ui_text(tg_ui *ui, int font, int x, int y, const char *s, uint32_t argb);
-typedef struct TG_LUA("ui.Screen") {
-    TG_LUA_ARG("array=ntabs") const tg_ui_tab *tabs; int ntabs, tab;
-    /* … */
-    TG_LUA_ARG("array=n") const tg_ui_item *items; int n;
-    TG_LUA_ARG("index") int sel;
-} tg_ui_screen;
-```
-
-And a scoped core function, in `device/runtime/common/tgc.h`:
-
-```c
-TG_LUA("config.get err=neg")
-int tgc_cfg_get(TG_LUA_ARG("self") const char *mod, const char *key,
-                TG_LUA_ARG("out=n") char *out, size_t n);
-```
-
-`tg.config.get("volume")` → the schema-checked value of this mod's setting; a script cannot name
-another mod.
-
-### Type mapping
-
-Anything not in this table fails generation, naming the header, line and parameter.
-
-| C | Lua | Check |
-|---|---|---|
-| `bool` | boolean | |
-| `int`, `long`, `int8_t`…`int64_t`, `uint8_t`…`uint32_t`, `size_t` | integer | range of the C type (`uint32_t` colors: 0…0xFFFFFFFF) |
-| `float`, `double` | number | |
-| annotated enum | integer | one of its constants |
-| `const char *` | string | no embedded NUL; borrowed for the call |
-| `const void *` + `len=` | string (bytes) | |
-| `char *` + `out=` | string (returned) | |
-| `const char *const *` + `array=` | sequence of strings | |
-| `const T *` / `T` (annotated struct) | table | recursively; nested structs by value; `array=` fields |
-| `T *` + `ret` | extra result | |
-| opaque `X *` of a `new=` class | userdata of that class | class tag, not closed |
-| return `const char *` | string (copied) | |
-| function pointers, `void *`, varargs, unannotated structs, other pointers | **refused** | |
-
-## The generator (`host/cli/src/luagen.ts`)
-
-1. Read `device/core/lua/exports.txt`. Search `device/` for `TG_LUA(` and `TG_LUA_ARG(` outside those
-   headers (and `tg_lua_api.h` itself): any hit fails the build, so a mark cannot be added somewhere
-   the generator does not look.
-2. For each header: the NDK's clang (`toolchain()` in `build.ts`) with
-   `--target=aarch64-linux-android28 -fsyntax-only -fparse-all-comments -DTG_LUA_SCAN -I…`
-   `-Xclang -ast-dump=json`. Keep declarations whose location is in that header.
-3. Read each mark's spec from the source text at the attribute's `expansionLoc`; parse and validate
-   it (known flags, referenced parameters exist, names `[a-z][a-z0-9_]*`, unique Lua names, every
-   handle class has one `new=` and one `free=`).
-4. Map types with the table above (`desugaredQualType` for typedefs such as `uint32_t`, `size_t`).
-5. Emit, sorted by Lua name so the output is stable:
-   - `device/core/lua/gen/tg_lua_bind.c`: one `lua_CFunction` per function (check every argument
-     first, then call, then push results: nothing raises while C holds a resource), struct and
-     array converters, enum tables, class metatables, and `tgl_open_bindings(L)`;
-   - `device/sdk/lua/tg.d.lua`: LuaLS `---@meta` stubs with the C comments, `---@param`/`---@return`
-     types and classes: the readable list of everything Lua can call.
-6. Write only on change, like `gen()`; `--check` reports staleness. `./tg dev build` runs it (it
-   already requires the NDK); CI's `git diff --exit-code` line gains `device/core/lua/gen` and
-   `device/sdk/lua`. Without an NDK the committed files are used.
-
-Generated code calls runtime helpers (`tgl_check_int(L, i, min, max)`, `tgl_check_handle`,
-`tgl_scratch(L, bytes)`, `tgl_self(L)`, `tgl_path(L, kind, rel)`), written and tested once by hand.
-Scratch memory is Lua userdata, so an error (`longjmp`) leaks nothing.
-
-## The runtime (`core.lua`)
-
-**Start.** A menu entry of a script program becomes, in the version's `menu` file,
-run `core/bin/tinkerglass_lua` and args `mods/<id>/lua/<main> [entry args]` (written by the
-planner; `core.menu` needs no change). `main.c` checks that the path lies under `mods/$TG_MOD_ID/lua/`
-(the id `core.menu` sets), names the process after the mod (`PR_SET_NAME`), routes `print` to the log
-and runs the script.
-
-**State.** `lua_newstate` with:
-
-- an allocator capped at `limits.lua_heap_bytes` (failure → "out of memory" error, app exits);
-- a seed from `getrandom`;
-- `luaL_openselectedlibs` with base, coroutine, math, string, table, utf8 only; then remove
-  `dofile`, `loadfile`, `string.dump`, and wrap `load` to text chunks only;
-- `require`: one searcher, module names `[a-z0-9_.]`, files only from the mod's `lua/` folder;
-  `require "tg"` gives the generated bindings plus the hand-written `tg.wait` (phase 5);
-- `LUA_COMPAT_GLOBAL=0`: `global` is a reserved word (no existing scripts to stay compatible with).
-
-**Limits.** A count hook every `limits.lua_hook_instructions` checks:
-
-- the stop flag (SIGTERM from a reload or `tgd stop`, also set from `tg_ui`'s handler) → error,
-  `<close>` handlers run, the UI lease is released;
-- the busy limit: more than `limits.lua_busy_ms` since the script last entered a waiting call
-  (`wait=` functions, `tg.wait`, `tg.time.sleep`) → error "busy for N ms". This is what keeps
-  "hold BACK to exit" working: `tg_ui` sees BACK only while the app waits for a key
-  (`device/lib/ui/ui.c:650`); a script must come back to a wait at least every `lua_busy_ms`.
-
-**Errors.** An uncaught error: `<file>:<line>: <message>` and a traceback to the log
-(`tgc_log`, component = mod id), `tone=red` and the message in the mod's status file if it declares
-`home`, exit code 1.
-
-**Identity of a running app.** Today `core.link` finds an app by `/proc/<pid>/exe` alone
-(`device/core/link/link.c:151`, `find_pid`). Every Lua app has the same executable, so the identity
-becomes "executable, and for `tinkerglass_lua` its first argument" in a shared helper in `tgc.c`,
-used by `core.link`. `tgd`'s `stop_apps` needs nothing: it stops every program under `/vendor` that is
-not `tgd`, a supervised core or `tg-usbd`, which includes `tinkerglass_lua`.
-
-## API, version 1
-
-What gets marked first. "Wrapper" means a new annotated function in `device/core/lua/api/`, used where
-the existing C function takes a raw path, fd or varargs, or needs a rule only Lua needs.
-
-| Lua | Source | Notes |
-|---|---|---|
-| `tg.log.info/warn/error(msg)` | wrapper over `tgc_log` | varargs are not bindable; `%s` only |
-| `tg.config.get(key)` | `tgc_cfg_get` marked directly (`self`, `out=`) | schema-checked or default |
-| `tg.config.set(key, value)` | wrapper over `tgc_cfg_set` | the one writer, merged under its lock |
-| `tg.status.set{tone=, value=, detail=, short=, tag=, glyph=, level=}`, `tg.status.clear()` | wrapper + struct `tgl_status` | `tg_status_self` lines first; written only when the text changed (I7) |
-| `tg.files.read(path)` | `tgc_read` marked (`path=files`, `out=`) | the mod's installed files |
-| `tg.data.read/write/remove(path, …)`, `tg.run.*` | wrappers | `data/<id>/`, `run/<id>/`; size cap `lua_file_bytes`, write rate cap `lua_writes_per_min` (I7) |
-| `tg.time.ms()`, `tg.time.sleep(ms)` | wrappers | monotonic; sleep is a wait |
-| `tg.app.launch(entry, args)`, `tg.app.launched_by()` | wrappers over `tg_request.h` | writer `lua-<pid>-<n>` |
-| `tg.ui.*`: `open`, `open_popup`, `open_popup_at`, `close`, `present`, `key`, `key_sounds`, `gradient`, `rect`, `outline`, `text`, `text_width`, `line_height`, `message`, `pane`, `dropdown`, `detail`, `dialog`, `move`, `load_palette`; enums `key`, `font`, `item`; `DOT_*` | `tg_ui.h` marked directly | not marked: `tg_ui_pixels` (per-pixel Lua is too slow and needs no binding), `tg_ui_open_canvas` (later, with overlay publishing) |
-| phase 5: `tg.hub.open()` → `hub:subscribe(topic)`, `hub:recv(timeout)` → `{yaw, pitch, roll, seq}`, `hub:close()` | wrappers over `tg_hub.h` | a handle owns the fd; IMU only |
-| phase 5: `tg.toggle.running()`, `tg.toggle.stop()`, `tg.toggle.claim()` | wrappers | the `kind: "toggle"` pid-file protocol (docs/mods.md) |
-| phase 5: `tg.wait{ ui=, hub=, timeout= }` | hand-written in `runtime.c` | one `poll` over keys, hub and a timer; returns the first event |
-
-Not marked, ever: `tgc_power_request`, `tgc_write_*`, `tgc_rm_rf`, `tgc_copy_file`, anything taking an
-absolute path, fd or callback, and anything in `tgd`. A new mark is an API addition: reviewed as such,
-listed in CHANGELOG under `core.lua`.
-
-`tg.wait` needs `tg_ui`'s input fds: a new SDK function in `tg_ui.h` (e.g. `tg_ui_pollfds` and a
-non-blocking key read), SDK minor bump.
-
-## Mods written in Lua
+### Repository
 
 ```
-tinkerglass-mod-hello/
-  mod.json
-  lua/main.lua
-  lua/view.lua
+tinkerglass-mod-lua/
+  mod.json, contract.json, gen/tg_lua_contract.h   (generated by ./tg dev build, committed)
+  tg_luaconf.h               force-included: luai_makeseed() from getrandom()
+  src/main.c                 command line: run, check, version
+  src/runtime.c, runtime.h   state, allocator cap, count hook, sandbox, require, errors, crash status
+  src/manifest.c             lua.json: strict JSON subset parser and checks
+  src/platform.c             the few tgc calls (settings, log, atomic write, read, mod name)
+  src/bind_*.c               tg.log, tg.config, tg.files, tg.data, tg.run, tg.status, tg.time, tg.app, tg.ui, tg.events
+  src/events_client.c        the runtime's broker connection: start on demand, reconnect, dispatch in waits
+  broker/*.c                 lua_events: socket, catalogue, routing, retained values, watchers
+  include/tg_lua_events.h    the event protocol and a header-only client (runtime, broker, native mods)
+  vendor/lua/src/            Lua 5.5.1 library sources (without lua.c, luac.c, onelua.c)
+  vendor/lua/LICENSE, README.md   version, URL, sha256 of the tarball
+  assets/LICENSE-lua.txt
+  lua.schema.json            JSON schema of lua.json (editors, app CI)
+  types/tg.d.lua             LuaLS stubs for app authors, hand-written
+  template/                  the app template: mod.json, lua.json, loader.c, lua/main.lua, .luarc.json, ci.yml
+  examples/hello/            a small app mod, built and tested with the runtime
+  test/                      host tests (run.sh, C drivers, Lua fixtures, surface.txt)
+  .github/workflows/ci.yml          reusable mod-build / mod-release of the platform, host tests
+  .github/workflows/lua-app-check.yml   reusable checks for app repositories
 ```
+
+### mod.json
 
 ```json
 {
-  "schema": 3, "id": "hello", "name": "Hello", "version": "1.0.0", "sdk": "^1.5.0",
-  "summary": "A Lua example.", "license": "MIT",
+  "schema": 3,
+  "id": "lua",
+  "name": "Lua runtime",
+  "version": "0.1.0",
+  "summary": "Runs mods written in Lua. Install it together with them.",
+  "license": "MIT",
+  "maturity": "alpha",
+  "sdk": "^1.4.0",
   "platforms": { "zv902": "1.0.1600" },
-  "requires": { "core.lua": "^1.0.0" },
-  "build": { "scripts": { "hello": { "main": "lua/main.lua", "src": ["lua/*.lua"] } } },
-  "menu": [{ "label": "Hello", "run": "hello" }],
-  "config": { "name": { "type": "string", "label": "Name", "default": "pilot" } },
-  "home": { "glyph": "settings", "idle": "Idle" }
+  "build": {
+    "bins": {
+      "lua": {
+        "src": ["src/*.c", "vendor/lua/src/*.c"],
+        "include": [".", "src", "include", "vendor/lua/src"],
+        "cflags": ["-DLUA_USE_POSIX", "-DLUA_COMPAT_GLOBAL=0", "-include", "tg_luaconf.h"],
+        "use": ["ui"]
+      },
+      "lua_events": {
+        "src": ["broker/*.c", "src/manifest.c"],
+        "include": [".", "src", "include"]
+      }
+    }
+  },
+  "assets": ["assets/LICENSE-lua.txt"]
 }
 ```
 
-```lua
-local tg <const> = require "tg"
-local view <const> = require "view"
+No menu, settings or Home row: the runtime has no screen of its own, and with no menu entry nothing
+asks `core.link` about either program. `lua_events` is its own small executable (no Lua, no `tg_ui`),
+so a running broker never looks like a Lua app. `-include tg_luaconf.h` is found
+through the unit's `include` dirs; phase 1 checks that the build's object cache notices changes to it
+(fallback: a wrapper `src/lauxlib_tg.c` that includes `tg_luaconf.h`, then `lauxlib.c`).
 
-local ui <close> = assert(tg.ui.open_popup("hello"))
-local items = { { kind = tg.ui.item.ACTION, label = "Hello, " .. tg.config.get("name") } }
-local sel = 1                                  -- Lua indices; `index` converts (n is filled from items)
-repeat
-  ui:pane{ head = { title = "Hello" }, items = items, sel = sel, focus = 1 }
-  ui:present()
-  local k = ui:key(1000)
-  if k == tg.ui.key.OK then tg.status.set{ tone = "green", value = "Greeted" } end
-until k == tg.ui.key.BACK or k == tg.ui.key.EXIT
+### contract.json
+
+```json
+{
+  "$comment": "Starting values, measured on the goggles in phase 6.",
+  "lua": {
+    "heap_bytes_max": 16777216,
+    "heap_bytes_default": 8388608,
+    "hook_count": 10000,
+    "busy_ms": 1000,
+    "wait_slice_ms": 20,
+    "manifest_bytes": 4096,
+    "script_bytes": 262144,
+    "file_bytes": 1048576,
+    "writes_per_min": 30,
+    "string_max": 4096,
+    "abi": 1
+  },
+  "events": {
+    "protocol": 1,
+    "start_ms": 2000,
+    "idle_s": 30,
+    "poll_ms": 500,
+    "payload_bytes": 1024,
+    "fields_max": 16,
+    "declared_max": 32,
+    "queue": 64,
+    "per_s": 20,
+    "clients_max": 32,
+    "subs_max": 32
+  }
+}
 ```
 
-Manifest and planner changes:
+### Start
 
-| Where | Change |
+`lua run --abi=<n> --manifest=<path> --program=<name> -- [args]`. Before running anything the
+runtime checks, refusing with a log line and a red status otherwise:
+
+- `--abi` is one it supports (all ABIs of its major version stay supported);
+- the manifest is `<its own version dir>/mods/<id>/assets/lua.json` (its own path from
+  `/proc/self/exe`), `<id>` is a valid mod id and equals `TG_MOD_ID` when set: only installed files of
+  the same version, never `data/` or a path from elsewhere;
+- `lua.json` parses (below) and names `<program>`;
+- its parent's executable is `<version>/mods/<id>/bin/<program>`, i.e. the app's loader. A run by hand
+  from the ADB shell (debugging) is allowed and logged; then its own pid stands for the app.
+
+`lua check <files>` (host build) syntax-checks scripts; `lua version` prints the runtime and API
+versions and the supported ABIs.
+
+### The Lua state
+
+For each run:
+
+- `lua_newstate` with an allocator capped at the program's `heap_kb` (at most `heap_bytes_max`) and a
+  seed from `getrandom`;
+- `luaL_openselectedlibs` with base, coroutine, math, string, table, utf8; then remove `dofile`,
+  `loadfile`, `string.dump`; `load` takes text chunks only; `print` goes to the log;
+- `require` with one searcher: names `[a-z0-9_]{1,32}`, each the file `<name>.lua` among the app mod's
+  installed assets (assets are flattened, so names are flat), loaded once; `require "tg"` gives the
+  bindings;
+- `LUA_COMPAT_GLOBAL=0`: `global` declarations work and `global` is reserved.
+
+### Limits
+
+A count hook every `hook_count` instructions raises an error when:
+
+- SIGTERM arrived (a reload or stop: `tgd` signals the loader and the runtime; the loader forwards too):
+  `<close>` handlers run, the UI handle is closed, the process exits;
+- the script ran more than `busy_ms` without entering a wait (`ui:key`, `tg.time.sleep`, `tg.wait`).
+  This keeps "hold BACK to exit" working: `tg_ui` sees BACK only while the app waits. Event callbacks
+  count as script time.
+
+### Errors and crashes
+
+An uncaught error: a log line with the traceback (component = the app's id, so
+`./tg logs --mod=<app>` shows it), `tone=red` with the message in the app's status, exit code 1. A
+fatal signal: a handler writes a prepared red status ("crashed, signal N") and re-raises; the GUI lease
+goes with the process.
+
+## Lua app mods
+
+### Repository
+
+```
+tinkerglass-mod-clock/
+  mod.json
+  lua.json
+  loader.c            verbatim from the runtime's template/; never edited
+  lua/main.lua
+  lua/face.lua
+  assets/clock.rgba
+  .luarc.json         points LuaLS at the runtime's types/tg.d.lua
+  .github/workflows/ci.yml   platform's mod-build / mod-release + the runtime's lua-app-check
+```
+
+### mod.json
+
+```json
+{
+  "schema": 3,
+  "id": "m00nyone_clock",
+  "name": "Clock",
+  "version": "1.0.0",
+  "summary": "A big clock with the battery level.",
+  "license": "MIT",
+  "sdk": "^1.4.0",
+  "platforms": { "zv902": "1.0.1600" },
+  "requires": { "lua": "^1.0.0" },
+  "build": { "bins": { "clock": { "src": ["loader.c"] } } },
+  "assets": ["lua.json", "lua/*.lua", "assets/clock.rgba"],
+  "menu": [{ "label": "Clock", "icon": "assets/clock.rgba", "run": "clock" }],
+  "config": { "seconds": { "type": "bool", "label": "Show seconds", "default": true, "live": true } },
+  "home": { "glyph": "settings", "idle": "Closed" }
+}
+```
+
+Everything is the platform's ordinary mod format: settings show on the app's page in the console,
+`home` gives it a Home row, `data` slots give it uploads in the web app, `kind: "toggle"` works with a
+`state` file the app writes. More programs: one `build.bins` entry per program, each from `loader.c`
+(~6 KB each); one binary per program keeps `core.link` from confusing two entries.
+
+### lua.json
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/<owner>/tinkerglass-mod-lua/v1.0.0/lua.schema.json",
+  "schema": 1,
+  "programs": {
+    "clock": { "main": "main", "heap_kb": 2048 }
+  },
+  "events": {
+    "alarm":   { "fields": { "label": "string", "at": "integer" } },
+    "running": { "fields": { "on": "boolean" }, "retained": true }
+  }
+}
+```
+
+- `programs`: one key per `build.bins` entry built from `loader.c`; `main` is a module name (the file
+  `main.lua` among the assets); `heap_kb` optional, at most the runtime's maximum.
+- `events` (optional): the events this mod may fire, as `<mod id>.<name>` (here
+  `m00nyone_clock.alarm`); names `[a-z][a-z0-9_]{0,31}`, at most `declared_max`; `fields` maps field
+  names to `string`, `integer`, `number`, `boolean` or `strings` (a list of strings), at most
+  `fields_max`; `retained` keeps the last value for new subscribers (see [Events](#events)).
+- A native mod that only fires events ships a `lua.json` with `events` and no `programs`.
+- On the goggles: a strict JSON subset (objects, strings, integers, booleans), at most
+  `manifest_bytes`, depth 4, unknown keys and duplicate keys refused. The platform's device formats are
+  line-based and `tgd` parses no JSON (AGENTS.md); this parser is the runtime mod's own, small and
+  fuzz-tested, and the broker uses the same one.
+
+### loader.c (ABI 1)
+
+```c
+/* loader.c: runs this mod's Lua program in the Lua runtime mod (tinkerglass-mod-lua, loader ABI 1)
+ * and stays its parent, so the platform sees this mod's program running. Copy unchanged. */
+int main(int argc, char **argv) {
+    /* 1. /proc/self/exe = <version>/mods/<id>/bin/<program>: split it (fail: exit 127).
+     * 2. runtime  = <version>/mods/lua/bin/lua
+     *    manifest = <version>/mods/<id>/assets/lua.json   (the same version, not `current`)
+     * 3. argv: lua run --abi=1 --manifest=<manifest> --program=<program> -- <argv[1..]>
+     * 4. SIGTERM, SIGINT, SIGHUP forwarded to the child.
+     * 5. fork; child: prctl(PR_SET_PDEATHSIG, SIGTERM), execve(runtime, argv, environ); if that fails,
+     *    write "Lua runtime missing" as a red status to $TG_RUN_DIR/status (tg_status.h), _exit(127).
+     * 6. wait; exit with the child's status (128 + signal when it was killed). */
+}
+```
+
+The prototype of steps 1–6 without the status write is 6 096 bytes (research.md). The ABI is the
+command line above, the unchanged environment from `core.menu`, the loader staying the parent, and exit
+code 127 with a red status for "runtime missing". The runtime supports every ABI of its major version;
+a new ABI comes only if the loader has to change, and old loaders keep working.
+
+## API v1 (hand-written, acting for the app mod)
+
+| Lua | Does | Built on |
+|---|---|---|
+| `tg.version` | runtime and API version | |
+| `tg.app.id`, `tg.app.name`, `tg.app.program`, `tg.app.args`, `tg.app.launched_by` | who and how | `TG_MOD_ID`, `tgc_cfg_mod_name`, the command line, `TG_LAUNCHED_BY` |
+| `tg.app.ready()` | tells `core.link` the app is ready (`run/<id>/ready` with the loader's pid) | the platform's `files.app_ready` |
+| `tg.app.launch(entry [, args])` | start another mod's app, as the console does | `tg_request.h` |
+| `tg.log.debug/info/warn/error(...)`, `print(...)` | a line in the ring log, component = the app's id | `tgc_log` |
+| `tg.config.get(key)`, `tg.config.set(key, value)`, `tg.config.changed()` | the app mod's own settings from its `mod.json` schema (the console shows the same); `changed` is true once after the file changed | `tgc_cfg_get`, `tgc_cfg_set`, a stat of the config file |
+| `tg.files.read(name)` | a file among the app mod's installed assets | read-only |
+| `tg.data.read/write/remove/list(name)` | the app mod's `data/<id>/` (its data slots' uploads land there) | writes atomic, capped by `file_bytes` and `writes_per_min` (I7) |
+| `tg.run.read/write/remove(name)` | scratch in `run/<id>/` (cleared every session, on flash) | same caps |
+| `tg.status.set{ tone=, value=, detail=, short=, tag=, glyph=, level=, pills= }`, `tg.status.clear()` | the app's Home row, pills and page card | `tg_status.h`; written only when the text changes |
+| `tg.time.ms()`, `tg.time.sleep(ms)`, `tg.time.now()` | monotonic ms; a wait; wall time as a table | libc |
+| `tg.ui.open{ popup=, x=, y=, w=, h= }` → `ui` | screen and buttons | `tg_ui_open`, `tg_ui_open_popup[_at]` |
+| `ui:close()` (also `<close>`, `__gc`), `ui:present()`, `ui:key([timeout_ms])` → `"UP"`, `"DOWN"`, `"LEFT"`, `"RIGHT"`, `"OK"`, `"BACK"`, `"EXIT"` or `nil`, `ui:sounds()` | | `tg_ui.h`; `key` is a wait |
+| `ui:gradient`, `ui:rect`, `ui:outline`, `ui:text` → width, `ui:text_width`, `ui:line_height` | drawing; fonts by name (`"body"`, `"strong"`, `"small"`, `"title"`, `"mono"`), colors `0xAARRGGBB` | `tg_ui.h` |
+| `ui:pane{ title=, note=, hint=, items={ {kind="toggle", label=, value=, detail=, tag=, dot="green"}, … }, sel= }` | the console's look | `tg_ui_pane`, 1-based `sel` |
+| `ui:message`, `ui:dialog` → `true`/`false`/`nil`, `ui:dropdown` → index or `nil`, `ui:detail` | modals | `tg_ui.h` |
+| `ui:load_palette()`, `tg.ui.move(items, sel, dir)` | theme; next selectable row | `tg_ui.h` |
+| `tg.events.on(name, fn [, match])` → `sub`, `sub:off()`, `tg.events.emit(name, fields)`, `tg.events.last(name)` | register for a predefined event, fire one of this mod's own, read a retained value ([Events](#events)) | the broker |
+| `tg.wait{ ui=, events=, timeout= }` | wait for the next key or event (events are also dispatched inside `ui:key` and `tg.time.sleep`) | `tg_ui_key` in slices of `wait_slice_ms` and the broker socket: `tg_ui` does not expose its fds |
+
+Conventions: enumerations as strings, 1-based indices, handles with `<close>`, failures as
+`nil, message`, programming errors raise. Every argument is checked before a C call; scratch memory is
+Lua userdata, so an error leaks nothing.
+
+Not exposed: per-pixel access, other mods' settings or files, absolute paths, fds, power requests,
+process spawning (apps start apps only through launch requests).
+
+Later (phase 7): `tg.hub.open()` → `hub:subscribe("imu")`, `hub:recv(timeout)` →
+`{ yaw=, pitch=, roll=, seq= }` and `tg.wait{ hub= }` (a non-blocking `tg_hub_recv` between slices);
+`tg.toggle.running/stop/claim(file)` for `kind: "toggle"` entries (the `state` file in `run/<id>/`, the
+loader's pid); the overlay card; starting an app on an event.
+
+## Events
+
+Mods register for predefined events and get them while they run. Events come from the runtime mod
+itself (state it observes on the platform, mod programs starting and ending) and from other mods
+(events they declare in `lua.json` and fire).
+
+### The broker
+
+- `mods/lua/bin/lua_events`, one per session. It holds `run/lua/events.lock` (`flock`) and serves
+  `run/lua/events.sock` (`SOCK_SEQPACKET`), modelled on the hub (docs/architecture.md, "Shared
+  hardware"): one message per packet, a fixed header (magic, protocol version, type, seq) checked at
+  `HELLO`, payload sizes checked, one `poll` loop, a bounded queue per client, never waiting for a slow
+  client (a gap in `seq` is what that client missed).
+- **Started on demand**: every runtime connects at start, so app start and end are always seen. If
+  nothing answers it spawns `lua_events` from its own version directory (double fork, own session,
+  `TG_*` environment only) and retries for `start_ms`; when two runtimes race, the lock lets one broker
+  win and the other exits.
+- **Ends** `idle_s` after its last client left, unless it holds retained values; with the session in
+  any case (`tgd`'s `stop_apps`, research.md).
+- **Identity from the kernel**: `SO_PEERCRED` gives the client's pid (as the hub does, `hub.c:260`).
+  Its executable, or for a runtime its parent loader's, must be `<the broker's version>/mods/<id>/bin/
+  <program>`; that gives the mod id. A client never names itself; anything else is refused.
+- **Broker gone**: clients see EOF, reconnect with a backoff, subscribe again and re-publish their own
+  retained values (the client keeps them), so a broker restart loses nothing that is still true.
+- **Catalogue**: at start the broker reads the `events` of every installed `mods/*/assets/lua.json` of
+  its version (a version switch restarts every app and so the broker), plus its built-in events.
+
+### Predefined events
+
+Every event is `<namespace>.<name>`; nothing else can be subscribed to or fired.
+
+| Namespace | Fired by | Declared in |
+|---|---|---|
+| `lua.*` | the broker only | the runtime (table below), part of its API version |
+| `<mod id>.*` | that mod's programs only (Lua apps through `tg.events.emit`, native programs through `tg_lua_events.h`) | that mod's `lua.json` `events` |
+
+A subscription to an undeclared event, an emission outside the emitter's own namespace, or fields
+missing, extra or of the wrong type are refused (an error in Lua).
+
+Built-in events, version 1. Each is watched only while someone subscribes to it:
+
+| Event | Fields | Fired when | Observed through |
+|---|---|---|---|
+| `lua.app_started` | `mod`, `program`, `pid`, `lua` (boolean) | a mod's program started | a runtime's `HELLO` at once; other programs: a `/proc` scan every `poll_ms` for executables under `mods/*/bin/` |
+| `lua.app_exited` | `mod`, `program`, `pid`, `code` (Lua apps; else -1) | it ended | the runtime's goodbye or its socket closing; the `/proc` scan |
+| `lua.status_changed` | `mod`, `tone`, `value`, `short` | a mod's Home status changed, or its writer died | the installed `settings` file (its `home` lines name each mod's status file), stamps of those files in `run/<mod>/`, `tg_status.h` to parse them and check the writer lives |
+| `lua.toggle_changed` | `mod`, `entry`, `on` | a toggle entry switched on or off | the installed `menu` file (toggle entries and their `state` files), `tg_status.h` liveness |
+| `lua.config_changed` | `mod`, `keys` (strings) | a mod's settings changed, from any writer | the stamp of `config/<mod>.conf`; `keys` are those whose value differs from the last read |
+| `lua.data_changed` | `mod` | a file in its data folder was added, replaced or removed | the stamp of `data/<mod>/` |
+| `lua.ui_busy` | `busy` | DJI's UI opened or closed its menu, a panel, the quick bar or a dialog | `run/display/ui_busy` |
+| `lua.gui_hidden` | `hidden`, `alpha` | an app took or released the GUI lease | `run/display/gui_hidden` |
+| `lua.palette_changed` | | a theme changed the shared palette | `run/ui/palette` |
+
+Through `lua.status_changed` and `lua.toggle_changed`, every installed mod that writes a Home status or
+has a toggle already fires state changes, native ones included, with no change to them.
+
+Mod events are declared in the emitter's `lua.json` (above). `retained: true` is for state ("is it
+running"): the broker keeps the last value and hands it to each new subscriber at once and through
+`tg.events.last`. Retained values live in the broker's memory for the session.
+
+### In Lua
+
+```lua
+local tg <const> = require "tg"
+
+-- register; the optional table filters on field values
+local sub = tg.events.on("lua.status_changed", function(e)
+  tg.log.info(e.from, e.mod, "is now", e.value)
+end, { mod = "network" })
+
+tg.events.on("m00nyone_clock.running", function(e) running = e.on end)   -- retained: arrives at once
+
+tg.events.emit("alarm", { label = "Tea", at = 1734520000 })   -- this mod's m00nyone_clock.alarm
+
+sub:off()
+```
+
+- Callbacks run one at a time, only while the app waits (`ui:key`, `tg.time.sleep`, `tg.wait`),
+  never in the middle of other Lua code. The busy limit covers them; an error in one is an app error.
+- Every event carries its fields plus `name`, `from` (the emitting mod's id, from the broker), `seq`
+  and `dropped` (events of this subscription lost since the last one).
+- Subscriptions end with the app. A subscription to an event of a mod that is not installed is refused,
+  so an app can tell "not installed" from "nothing happened".
+
+### From native mods
+
+`include/tg_lua_events.h` is the protocol and a header-only client, the way `tg_hub.h` is the hub's.
+A native mod copies it into its repository (docs/mods.md: a mod that talks to another copies that
+interface and pins the other mod's version in `requires`), declares its events in a `lua.json` with
+only `events`, and requires the runtime mod. Only from programs: a preload runs on the stock UI's
+threads and must not wait on a socket.
+
+### Limits and safety
+
+| Limit | Value |
 |---|---|
-| `contract/mod.schema.json`, `host/core/src/mod/manifest.ts` | `build.scripts: { <name>: { main, src } }`; `build.anyOf` accepts it; names unique across `bins` and `scripts`; `menu.run` may name either; `src` only `.lua` under `lua/`, valid relative paths, at most `limits.lua_script_bytes` each; a mod with `scripts` must `require` `core.lua`; `use` enum gains `lua`, accepted only for `core.*` modules |
-| `host/core/src/plan.ts` | install each script at `mods/<id>/lua/…` (mode 0644, label `file`); `menuText` writes the runtime and the script path for script entries |
-| `host/cli/src/build.ts` | `withLibs` for `lua` (sources from `device/lib/lua`, `-DLUA_USE_POSIX -DLUA_COMPAT_GLOBAL=0 -include tg_luaconf.h`); run the generator; syntax-check scripts; copy `device/lib/lua/LICENSE` into the bundle as the font licence is |
-| `./tg dev pack` | a mod with only scripts packs without the NDK; the reusable `mod-build.yaml` skips the NDK for it |
-| web app | the install review and mod cards say "Lua (sandboxed)" or "native code" |
-| `contract/device.json` | `files.lua` (`core/bin/tinkerglass_lua`), `files.lua_dir` (`lua`), and `limits`: `lua_heap_bytes`, `lua_hook_instructions`, `lua_busy_ms`, `lua_wait_slice_ms`, `lua_out_bytes`, `lua_array_max`, `lua_script_bytes`, `lua_file_bytes`, `lua_writes_per_min` (starting values from host tests, then measured on hardware) |
+| emissions per mod | `per_s` per second; more are refused and logged once |
+| queue per subscriber | `queue` events; when full the oldest non-retained event is dropped and counted in `dropped` |
+| payload | `payload_bytes`, `fields_max` fields, strings at most `string_max` |
+| connections, subscriptions | `clients_max`, `subs_max` per client |
 
-Syntax check: `tinkerglass_lua --check <files>` built for the host (`-DTG_HOST`) from the same
-sources, run by `./tg dev build`, `./tg dev pack` and CI. Where no host C compiler exists (Windows
-without the container) it is skipped with a notice, as `pnpm test` skips C tests; CI always runs it.
+- **No flash writes** (I7): the socket and lock file are created once per broker start; retained values
+  stay in memory; the watchers only `stat` and read. Polling at `poll_ms` matches the loader's own
+  change watcher (twice a second).
+- **SELinux**: the same as the hub: `dji_services` creates socket files in `system_data_file`
+  directories and connects to its own sockets.
+- **Trust**: `from` comes from the kernel; payloads are plain values checked against the declaration;
+  nothing in an event is executed or used as a path.
+- **Platform files read**: the installed `settings` and `menu` files are line-based but internal to the
+  platform (written by `host/core/src/plan.ts`); their parsing sits in one file of the broker
+  (`broker/platform_files.c`), checked against the pinned platform in CI.
 
-## Developer workflow
+### Later: start an app on an event
 
-| Step | Command |
+Registering in `lua.json` (e.g. `"start_on": { "lua.toggle_changed": "clock" }`) so that the broker
+writes a launch request when the event fires needs a broker running from the start of every session.
+Mods have nothing that starts with the session. Options, an open point: a tiny `preload` in the runtime
+mod that only writes one launch request for the broker in `tg_mod_init` (native code in the stock UI,
+no Lua, but it joins the health check), or a platform feature for programs started with the session.
+
+## Keeping it maintained
+
+- **Surface snapshot**: the host build lists every name reachable from `tg`, and every built-in event
+  with its fields, into `test/surface.txt`; any difference fails the test. That list is the whitelist,
+  reviewed as a diff.
+- **Stubs**: a test checks that `types/tg.d.lua` names the same functions.
+- **`tgc` in one file**: `src/platform.c`; `tgc` comes with `"use": ["ui"]` but is not documented for
+  mods.
+- **Versions**: the runtime's SemVer is the Lua API version: additions minor, changes and removals major.
+  App mods pin it in `requires`; the planner enforces it for every plan.
+- **Loader copies**: `lua-app-check` fails when an app's `loader.c` differs from the template of its ABI.
+- **Platform and Lua updates**: CI builds against the platform commit its reusable workflows are pinned
+  to; Lua is pinned by version and tarball hash; each move is its own PR with the host tests.
+
+## App author workflow
+
+| Step | How |
 |---|---|
-| Editor types | point LuaLS at `device/sdk/lua/tg.d.lua` (documented `.luarc.json` snippet) |
-| Check | `./tg dev lua check --dir=<mod>` |
-| Preview without goggles | `./tg dev lua run --dir=<mod> <program> --keys=DOWN,OK --dump=frames/`: the host runtime renders `tg_ui` frames to PNG (`TG_UI_KEYS`, `TG_UI_DUMP`, host PNG encoder) |
-| On the goggles | `./tg dev push <id>`, `./tg dev open <entry>`, `./tg logs --mod=<id>`, `./tg ui go/set/expect` (works unchanged: `tg_ui` writes the UI state) |
-| Pack and publish | `./tg dev pack --dir=<mod>`; same release, trust and attestation path as native mods |
+| Start | copy `template/` (or use it as a GitHub template), set the id, name, program and `lua.json` |
+| Types | LuaLS with `.luarc.json` from the template |
+| Check | the reusable `lua-app-check.yml` in CI: `lua.json` against the schema (programs, `events` names, fields and types); programs ↔ `build.bins` from `loader.c`; scripts among the assets, basenames unique; `requires.lua` present; `loader.c` unchanged; `lua check` on every script |
+| Try on goggles | `./tg dev build` (needs the NDK for `loader.c`), then `./tg dev push <app> https://github.com/<owner>/tinkerglass-mod-lua --preview` and again with `--confirm=<hash>`: the local app plus the runtime's release, in RAM |
+| Run and look | the console, or `./tg dev open <app>`; `./tg logs --mod=<app>`; `./tg ui state` / `go` / `expect` work unchanged (`tg_ui` writes the UI state) |
+| Preview without goggles | the runtime repository's `test/run.sh preview --app=<dir> --program=<name> --keys=DOWN,OK` renders frames on the PC (needs a platform checkout and a C compiler) |
+| Release | tag `v<version>`; the platform's reusable `mod-release.yml` builds, attests and announces, as for any mod |
 
 ## Tests
 
 | Where | What |
 |---|---|
-| `host/cli/test/luagen.test.ts` | fixture headers for every row of the type table and every flag; refusals (unsupported type, unknown flag, missing `out=` length, duplicate names, a mark outside `exports.txt`, handle without `free=`); stable output; needs a clang (NDK's, else the system's), skipped otherwise |
-| `device/core/lua/test` (host build, `-DTG_HOST`, `TG_ROOT`) | the generated bindings against fake `tgc`/`tg_ui` state: frames rendered from a script; `config.get/set` through the schema; status written only on change; `path=` refusals (`..`, absolute, symlink); sandbox (`io`, `os`, `debug`, `package.loadlib`, `string.dump`, binary `load` absent; an unmarked SDK function is unreachable, e.g. `tg.ui.pixels == nil`); heap cap; busy limit; SIGTERM ends a busy script and releases the lease; `require` stays inside `lua/`; error → log + red status |
-| `host/core/test` | manifest validation of `scripts`; planner file entries and menu lines; `requires core.lua` enforced; pack of a scripts-only mod without the NDK |
-| `device/core/link/test` | two Lua apps told apart by their script |
-| hardware (docs/safety.md rows, "not yet validated" until done) | start from the console and `tg dev open`; BACK and BACK held; BACK held while a script loops (busy limit, then exit, stock GUI back); reload stops Lua apps; heap cap; core.link launch of the right Lua app; a toggle service; an IMU client; count of status-file writes over 10 min |
+| runtime, host (`test/run.sh`, Linux or macOS with a C compiler, platform checkout from CI's pin) | `lua.json` parser (sizes, depth, duplicates, unknown keys, bad UTF-8, fuzzed input); start checks (ABI, manifest path of another version or in `data/`, id mismatch); sandbox (`io`, `os`, `package`, `debug`, `string.dump`, binary `load` absent); `require` limited to the app's assets; heap cap; busy limit; SIGTERM ends a busy script and releases the screen; crash status; caps of `tg.data`/`tg.run`; status written only on change; settings through the schema; argument checks of every binding; frames of `examples/hello` (`TG_UI_KEYS`, `TG_UI_DUMP`); surface and stubs |
+| loader, host (Linux) | path splitting (`/vendor` and RAM-try layouts, malformed paths → 127), signal forwarding, exit status, parent death, runtime missing |
+| broker, host (Linux: `SOCK_SEQPACKET`, `SO_PEERCRED`, `/proc`), fake version tree under `TG_ROOT` with test clients copied to `mods/<id>/bin/` | protocol version refusal; identity from the executable (and the loader parent), an unknown executable refused; catalogue from several `lua.json`; namespace and declaration checks, wrong fields; filters; retained values to late subscribers; a slow subscriber's drops counted, others unaffected; the emit rate limit; start race (two runtimes, one broker); idle exit, kept alive by retained values; broker killed → clients reconnect and re-publish; each built-in event from its file (status file rewritten or writer dead, toggle state, config keys diff, data folder, display files, a program under `mods/*/bin/` starting and ending); no file written but the socket and lock |
+| events through the runtime, host | `tg.events.on/off/emit/last` and `tg.wait`; callbacks only in waits; the busy limit in a callback; events dispatched inside `ui:key` |
+| CI | the platform's `mod-build.yaml` for the runtime and `examples/hello`; the host tests; `lua-app-check` on `examples/hello` |
+| goggles (a "Validated" table in the runtime's README, each row with date and firmware) | an app from the console; its settings page and Home row; `./tg dev open <app>` returns ready with the loader's pid; two Lua apps each recognised by `core.link`; BACK and BACK held; a looping script ended by the busy limit with the stock GUI back; a reload stops loader, runtime and broker; a crash shows on Home; an in-place switch while an app runs; two Lua apps exchanging a declared event; `lua.status_changed` from a native mod's Home status (e.g. Network) and `lua.toggle_changed` from its switch; `lua.ui_busy` while DJI's menu opens; flash writes over 10 minutes |
 
-## Docs and repository rules
+## Platform
 
-- New `docs/lua.md`: writing a Lua mod, the sandbox, limits, the annotation rules for platform
-  contributors. Link from docs/mods.md ("What a mod can contain": Lua programs).
-- docs/architecture.md: a decision entry (options considered: in the UI, per-mod interpreters,
-  one core runtime; annotations vs a hand-written binding table).
-- docs/safety.md: invariant on the Lua surface (only marked functions; paths scoped; I7 caps) and the
-  validation rows.
-- docs/dev.md: `tg dev lua check|run`, the generator.
-- CHANGELOG.md: SDK 1.5.0 (`tg_lua_api.h`, `tg_ui` poll API), `core.lua` 1.0.0.
-- AGENTS.md: map rows (`device/lib/lua`, `device/core/lua`); traps: "never edit
-  `device/core/lua/gen` or `device/sdk/lua/tg.d.lua`: mark the C declaration and run
-  `./tg dev build`", "`TG_LUA` marks only in headers listed in `device/core/lua/exports.txt`",
-  "`device/lib/lua` is upstream Lua, unmodified: configure through flags and `tg_luaconf.h`";
-  definition of done: generated bindings committed as the build regenerated them.
+No change. Used as it is: `build.bins`, `assets`, `requires`, `menu`, `config`, `home`, `data`,
+`core.menu`'s launch and environment, `core.link`'s identity and ready file, `tgd`'s app stop, the
+reusable mod workflows and attestations; for events also the installed `settings` and `menu` files,
+the mods' status and toggle state files, `run/display/ui_busy`, `run/display/gui_hidden`,
+`run/ui/palette`, and the hub's socket design.
+
+Accepted limits, each liftable later by its own proposal under `docs/proposals/` if wanted:
+
+| Limit | What would lift it |
+|---|---|
+| Building an app mod needs the NDK (for `loader.c`) | a platform build target for a shared runtime library, or prebuilt loaders |
+| The runtime mod is not selected automatically with an app | selecting `requires` in the install review |
+| An extra ~6 KB process per running app | a library build target (in-process runtime) |
+| The runtime relies on undocumented `tgc` functions | documenting `tgc_cfg_get`, `tgc_cfg_set`, `tgc_log`, `tgc_read`, `tgc_write_atomic`, `tgc_cfg_mod_name` for programs |
+| Events reach only running apps; nothing can start an app on an event | a platform feature for programs started with the session (or the preload stub in [Events](#later-start-an-app-on-an-event)) |
+| The broker reads the platform's internal `settings` and `menu` files | documenting their `home`, `menu` and toggle lines for mods |
+| State events are polled (`poll_ms`), not pushed | change notices from the platform for status and state files |
 
 ## Phases
 
-One PR each, branch `users/m00nyONE/lua-<phase>`. Estimates for one person.
-
 | Phase | Content | Done when | Effort |
 |---|---|---|---|
-| 1. Vendor | `device/lib/lua` 5.5.1, `tg_luaconf.h`, `use: ["lua"]` (core only), licence in bundle | `./tg dev build` compiles a test core program with Lua, 0 warnings, only allowed `NEEDED` | 1 day |
-| 2. Generator | `tg_lua_api.h`, `luagen.ts`, `exports.txt`, fixtures, CI diff check | fixture tests pass; generated files stable | 3–5 days |
-| 3. Runtime | `core.lua`: state, sandbox, allocator, hook, busy/stop, `require`, errors; runtime helpers; host test harness | sandbox and limit tests pass on the host | 3–5 days |
-| 4. API v1 | marks in `tg_ui.h`, `tgc.h`; wrappers for log, config, status, files/data/run, time, app; `tg.d.lua` | a host-rendered Lua app matches expected frames; surface reviewed | 3–5 days |
-| 5. Lua mods | schema, manifest, planner, menu lines, build, pack without NDK, syntax check, `core.link` identity, `mods/template_lua`, `tg dev lua check|run` | template installs with `tg dev push`, opens from the console (hardware) | 3–5 days |
-| 6. Events and services | `tg_ui` poll API, `tg.wait`, hub handle, toggle helpers | an IMU-driven Lua app and a Lua toggle on hardware | 3–5 days |
-| 7. Docs and validation | docs, CHANGELOG, AGENTS.md, safety.md rows from the hardware runs | `pnpm typecheck`, `pnpm test`, `./tg dev build --experimental`, `svelte-check`, the service worker's `tsc` pass | 2–3 days |
+| 1. Skeleton | runtime repository, vendored Lua 5.5.1, `tg_luaconf.h`, `contract.json`; `loader.c` template; `examples/hello` | both build from `mods-external/` with 0 warnings; `./tg dev open lua_hello` logs a line through loader and runtime on the goggles | 1–2 days |
+| 2. Runtime | start checks, `lua.json` parser, state, sandbox, limits, `require`, errors, crash status; host tests; loader tests | host tests pass | 3–4 days |
+| 3. Bindings v1 | app, log, config, files, data, run, status, time, ui; `types/tg.d.lua`; surface test | `examples/hello`'s frames match on the host | 4–6 days |
+| 4. Events | `lua_events` (socket, identity, catalogue, routing, retained values, limits, built-in watchers), `tg_lua_events.h`, the runtime's client, `tg.events`, `tg.wait`; broker host tests | the broker tests pass; two example apps exchange an event and see `lua.status_changed` on the goggles | 5–7 days |
+| 5. App template | `template/`, `lua.schema.json` (with `events`), `lua-app-check.yml`, `lua check`, README for app authors | a fresh app from the template passes CI and runs on the goggles | 2–3 days |
+| 6. Release | runtime and example releases through the reusable workflows; hardware validation; limits measured | first attested releases; the validation table filled | 2–3 days |
+| 7. Later | hub in `tg.wait`, toggle helpers, overlay card, starting apps on events | as needed | |
 
-Total roughly 4–6 weeks.
+Total roughly 4–5 weeks for one person.
 
 ## Risks
 
 | Risk | Mitigation |
 |---|---|
-| A mark exposes more than intended (a path, fd or power function) | D6 rules enforced by the generator where it can (`path=`, `self`, refused types); review of every `tg.d.lua` diff; the "never marked" list above |
-| A C signature change silently changes the Lua API | the generated `tg.d.lua` diff shows it; a changed or removed entry is a `core.lua` major version |
-| clang's JSON AST changes between NDK releases | the generator reads few fields; its fixture tests run on every NDK the CI uses |
-| Contributors without the NDK cannot regenerate | same as building device code today; the committed files keep working |
-| Lua 5.5 is young | pinned by version and tarball hash; updates are their own PR with the host tests |
-| Size | ~275 KB once for the interpreter (bundle budget 3 MiB); per mod only its scripts |
-| Device memory and CPU unknown under real apps | limits in the contract, measured in phase 7 before raising defaults |
+| Loader copies drift or need an update | "unchanged" check in `lua-app-check`; the loader does nothing that may change; ABIs never dropped within a major |
+| App installed without the runtime | `requires` makes the planner refuse the plan with a message; should it happen anyway, the loader puts "Lua runtime missing" on the app's Home row and exits 127 |
+| `tgc` changes without an SDK bump | one file (`src/platform.c`); CI against the pinned platform |
+| JSON on the goggles | strict, bounded parser with fuzzed tests; the same file schema-checked in CI |
+| An SDK major bump makes releases incompatible (readers accept the same major, no newer) | rebuild and release, as for every native mod; app mods rebuild their loader with it |
+| Size: ~400–450 KB runtime once, ~6 KB per app program | `-Os` saves ~40 KB if needed |
+| Memory and CPU of real apps unknown | limits in `contract.json` and per program in `lua.json`, measured in phase 6 |
+| Lua 5.5 is young | pinned version and hash; host tests on every update |
+| The broker is one process every app depends on for events | apps run without it (only `tg.events` fails, with a message); clients reconnect and re-publish retained values; the hub's tested design |
+| Event storms or a flooding mod | per-mod emit rate, bounded queues per subscriber, drops counted, never blocking |
+| Built-in event names and fields become an API | listed in the surface snapshot; additions minor, changes major, as for functions |
+| `/proc` scans and polling cost | only for events someone subscribed to, at `poll_ms`; measured in phase 6 |
+
+## Open points
+
+1. The runtime's id: `lua` (published by tinkerglass-org) or `<owner>_lua`. It is written into every
+   `loader.c` (`mods/<id>/bin/lua`), so it must be fixed before 1.0.
+2. Licences: the runtime (MIT like Lua, or AGPL-3.0-or-later like the platform) and the template's.
+3. Whether app authors may change `loader.c` at all, or the check stays strict.
+4. Starting apps on events: a preload stub in the runtime mod, a platform feature, or not at all.
+5. Whether mod events can be limited to named receivers (`"to": [...]` in the declaration), or all
+   declared events stay public as planned.

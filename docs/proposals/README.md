@@ -6,7 +6,7 @@ Nothing here describes how tinkerglass works today; for that see [architecture.m
 
 | Topic | Status | Documents |
 |---|---|---|
-| Lua runtime for mods | planned | [research](lua-runtime/research.md), [plan](lua-runtime/plan.md) |
+| Lua apps as mods, with a Lua runtime mod | planned | [research](lua-runtime/research.md), [plan](lua-runtime/plan.md) |
 
 ## Structure
 
